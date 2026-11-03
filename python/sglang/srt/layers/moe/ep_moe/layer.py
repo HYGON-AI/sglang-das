@@ -452,13 +452,14 @@ def m_grouped_w4a8_gemm_nt_masked_hipc_wrapper(
     masked_m: torch.Tensor,
     expected_m_per_group: int,
 ) -> torch.Tensor:
-    return m_grouped_w4a8_gemm_nt_masked_hipc(
+    m_grouped_w4a8_gemm_nt_masked_hipc(
         (a0, a1),
         (b0, b1),
         d,
         masked_m,
         expected_m_per_group,
     )
+    return d
 
 
 def m_grouped_w4a8_gemm_nt_masked_hipc_fake(
@@ -1161,7 +1162,9 @@ class DeepEPMoE(FusedMoE):
         i_s: Optional[torch.Tensor] = None,
     ):
         if self.deprecate_flag:
-            if is_in_breakable_cuda_graph() and _should_break_only_hcu_deepgemm_core(self.quant_config):
+            if is_in_breakable_cuda_graph() and _should_break_only_hcu_deepgemm_core(
+                self.quant_config
+            ):
                 return self.hcu_ll_moe_core(dispatch_output)
             return super().run_moe_core(
                 dispatch_output,
@@ -1303,7 +1306,9 @@ class DeepEPMoE(FusedMoE):
             from sglang.srt.layers.moe.ep_moe.welm_masked_moe import welm_masked_moe
 
             return welm_masked_moe(
-                hidden_states, self.w13_weight, self.w2_weight,
+                hidden_states,
+                self.w13_weight,
+                self.w2_weight,
                 masked_m[: hidden_states.shape[0]].to(torch.int32),
                 int(expected_m) if expected_m else 16,
             )
