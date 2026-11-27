@@ -13,6 +13,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.utils import is_hcu
 
 logger = init_logger(__name__)
 
@@ -36,7 +37,7 @@ class SageAttentionBackend(AttentionBackend):
 
     @classmethod
     def supports_ring_rotation(cls) -> bool:
-        return True
+        return not is_hcu()
 
     accept_output_buffer: bool = True
 
@@ -68,6 +69,8 @@ class SageAttentionImpl(AttentionImpl):
         self.causal = causal
         self.softmax_scale = softmax_scale
         self.dropout = extra_impl_args.get("dropout_p", 0.0)
+        if is_hcu() and self.dropout:
+            raise ValueError("HCU SageAttention requires zero dropout.")
 
     def forward(
         self,
@@ -108,6 +111,41 @@ class SageAttentionImpl(AttentionImpl):
             if cu_seqlens_host is not None
             else tuple(int(x) for x in cu_seqlens.tolist())
         )
+        if is_hcu():
+            from sageattention import sageattn_varlen
+
+            if any(right < left for left, right in zip(bounds, bounds[1:])):
+                raise ValueError("packed sequence offsets must be nondecreasing")
+            if query.shape[0] == 0:
+                return torch.empty_like(query)
+            used = _trailing_padding_used_len(
+                total_tokens=query.shape[0], max_seqlen=max_seqlen, bounds=bounds
+            )
+            if any(right == left for left, right in zip(bounds, bounds[1:])):
+                bounds = tuple(dict.fromkeys(bounds))
+                cu_seqlens = torch.tensor(
+                    bounds, dtype=torch.int32, device=query.device
+                )
+            cu_seqlens = cu_seqlens.to(device=query.device, dtype=torch.int32).contiguous()
+            native_max_seqlen = max(
+                max_seqlen, max(right - left for left, right in zip(bounds, bounds[1:]))
+            )
+            output = sageattn_varlen(
+                query.contiguous(),
+                key.contiguous(),
+                value.contiguous(),
+                cu_seqlens,
+                cu_seqlens,
+                native_max_seqlen,
+                native_max_seqlen,
+                is_causal=self.causal,
+                sm_scale=self.softmax_scale,
+            )
+            output = output[0] if isinstance(output, (tuple, list)) else output
+            if used is not None:
+                output[used:] = 0
+            return output
+
         return self._sage_packed(
             query.contiguous(),
             key.contiguous(),
