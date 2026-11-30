@@ -24,7 +24,7 @@ kernel. Inside the DiT, any call the kernels cannot serve -- cross/refiner
 attention, short sequences, non-bf16 -- runs dense instead. On any other GPU
 the resolver refuses the backend at startup rather than falling back.
 
-HCU gfx936/gfx938 uses the optional DCU BSA BF16/D128 forward kernel. Its
+HCU gfx936/gfx938 uses the optional AITER BSA BF16/D128 forward kernel. Its
 ascending-index contract is handled at the HCU call boundary; the router and
 existing NVIDIA dispatch are unchanged.
 
@@ -208,7 +208,7 @@ def _get_subblock_sparse_attention_runner(device: torch.device):
     if torch.version.hip is not None:
         arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
         if arch not in ("gfx936", "gfx938"):
-            raise RuntimeError(f"DCU BSA 0.2.0 does not support {arch}.")
+            raise RuntimeError(f"AITER SubBlock sparse attention does not support {arch}.")
         return _hcu_sparse_attention
     capability = torch.cuda.get_device_capability(device)
     if capability == (9, 0):
@@ -229,15 +229,15 @@ def _hcu_sparse_attention(
     topk: int,
     softmax_scale: float,
 ) -> torch.Tensor:
-    """Run the delivered DCU kernel without changing SubBlock selection.
+    """Run AITER BSA without changing SubBlock selection.
 
-    DCU BSA 0.2.0 requires ascending indices. Sorting preserves the selected
+    AITER BSA requires ascending indices. Sorting preserves the selected
     set; NVIDIA kernels retain their existing input and dispatch paths.
     """
-    from dcu_bsa import bsa_attn_blk64_fwd
+    from aiter import bsa_attn_blk64_fwd
 
     index = q2k_block_index.sort(dim=-1).values.contiguous()
-    out, _ = bsa_attn_blk64_fwd(
+    return bsa_attn_blk64_fwd(
         q,
         k,
         v,
@@ -247,7 +247,6 @@ def _hcu_sparse_attention(
         q2k_block_nums=None,
         softmax_scale=softmax_scale,
     )
-    return out
 
 
 def _run_subblock_sparse_attention(
