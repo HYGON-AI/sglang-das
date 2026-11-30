@@ -208,7 +208,9 @@ def _get_subblock_sparse_attention_runner(device: torch.device):
     if torch.version.hip is not None:
         arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
         if arch not in ("gfx936", "gfx938"):
-            raise RuntimeError(f"AITER SubBlock sparse attention does not support {arch}.")
+            raise RuntimeError(
+                f"AITER SubBlock sparse attention does not support {arch}."
+            )
         return _hcu_sparse_attention
     capability = torch.cuda.get_device_capability(device)
     if capability == (9, 0):
