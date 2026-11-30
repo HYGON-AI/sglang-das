@@ -31,6 +31,27 @@ from sglang.srt.utils import is_hcu
 logger = init_logger(__name__)
 
 
+@lru_cache(maxsize=1)
+def _has_hcu_sage_attention() -> bool:
+    try:
+        import sageattention
+    except ModuleNotFoundError as exc:
+        if exc.name != "sageattention":
+            raise
+        reason = "sageattention is not installed"
+    else:
+        if all(
+            callable(getattr(sageattention, name, None))
+            for name in ("sageattn", "sageattn_varlen")
+        ):
+            return True
+        reason = "sageattn or sageattn_varlen is missing"
+    logger.warning(
+        "HCU SageAttention unavailable (%s), using the default backend.", reason
+    )
+    return False
+
+
 # ROCm uses the same torch.cuda interface
 class RocmPlatform(Platform):
     _enum = PlatformEnum.ROCM
@@ -108,6 +129,14 @@ class RocmPlatform(Platform):
         head_size: int,
         dtype: torch.dtype,
     ) -> str:
+        if selected_backend == AttentionBackendEnum.SAGE_ATTN and is_hcu():
+            if _has_hcu_sage_attention():
+                return (
+                    "sglang.multimodal_gen.runtime.layers.attention.backends."
+                    "sage_attn.SageAttentionBackend"
+                )
+            selected_backend = None
+
         if selected_backend == AttentionBackendEnum.TORCH_SDPA:
             logger.info("Using Torch SDPA backend.")
             return "sglang.multimodal_gen.runtime.layers.attention.backends.sdpa.SDPABackend"
