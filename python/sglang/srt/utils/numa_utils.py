@@ -17,6 +17,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import get_cpu_ids_by_node, is_cuda, is_xpu
+from sglang.srt.utils.common import is_hcu
 
 _is_cuda = is_cuda()
 _is_xpu = is_xpu()
@@ -62,6 +63,16 @@ def configure_subprocess(server_args: ServerArgs, gpu_id: int):
                     return
                 executable, debug_str = _create_numactl_executable(
                     numactl_args=numactl_args
+                )
+                # numactl_args already carries cpunodebind/physcpubind (the
+                # node-cpus ∩ cpuset result) and membind, so one line answers
+                # "which node / which cpus / which memory policy".
+                logger.info(
+                    "NUMA bind: gpu=%s node=%s args=[%s] allowed_cpus=%d",
+                    gpu_id,
+                    numa_node,
+                    numactl_args,
+                    len(os.sched_getaffinity(0)),
                 )
                 if _is_xpu:
                     debug_str += (
@@ -375,12 +386,24 @@ def _can_set_mempolicy() -> bool:
         return False
 
 
+def _hcu_enabled() -> bool:
+    """Whether HCU participates in NUMA detection (env gate, default on)."""
+    if not envs.SGLANG_HCU_AUTO_NUMA_BIND.get():
+        return False
+    try:
+        return is_hcu()
+    except Exception:
+        return False
+
+
 def _is_numa_available() -> bool:
     """
     Check if NUMA is available and not already configured externally.
     A host where only CPU affinity can be set (a container without SYS_NICE) counts.
     """
-    if not (_is_cuda or _is_xpu):
+    # HCU (HIP + gfx) is neither CUDA nor XPU, but it does have a usable
+    # GPU->NUMA source (PCI sysfs). Include it unless the env gate says no.
+    if not (_is_cuda or _is_xpu or _hcu_enabled()):
         return False
 
     # Check if this is a numa system.
@@ -407,6 +430,10 @@ def _query_numa_node_for_gpu(device_id: int):
     """
     if _is_xpu:
         return _query_numa_node_for_xpu(device_id)
+
+    # HCU has neither torch.xpu nor NVML; resolve through PCI sysfs instead.
+    if _hcu_enabled():
+        return _query_numa_node_for_hcu(device_id)
 
     try:
         import pynvml
@@ -450,6 +477,74 @@ def _query_numa_node_for_gpu(device_id: int):
             pynvml.nvmlShutdown()
         except Exception:
             pass  # Ignore shutdown errors
+
+
+def _hcu_pci_bdf(device_id: int) -> Optional[str]:
+    """HCU: logical device -> sysfs BDF.
+
+    HCU reports ``pci_bus_id`` as a **decimal PCI bus number** (91 -> 0x5b ->
+    ``0000:5b:00.0``), unlike CUDA which already gives a BDF string. A
+    CUDA-style string is therefore returned as-is.
+
+    ``get_device_properties`` takes the logical index, which torch has already
+    remapped through HIP_VISIBLE_DEVICES -- reordered visibility needs no extra
+    handling here (unlike NVML/``hy-smi``, whose indices are physical).
+    """
+    try:
+        raw = torch.cuda.get_device_properties(device_id).pci_bus_id
+    except Exception as e:  # noqa: BLE001 - best-effort probe
+        logger.warning(
+            "HCU: cannot read pci_bus_id for logical device %s (%s); "
+            "pass --numa-node explicitly",
+            device_id,
+            e,
+        )
+        return None
+
+    if raw is None:
+        return None
+
+    # Already a BDF string ("0000:5b:00.0").
+    if isinstance(raw, str) and raw.count(":") == 2:
+        return raw.lower()
+
+    try:
+        bus = int(str(raw), 0)
+    except (TypeError, ValueError):
+        logger.warning(
+            "HCU: unusable pci_bus_id %r for logical device %s", raw, device_id
+        )
+        return None
+
+    bdf = f"0000:{bus:02x}:00.0"
+    if not os.path.isdir(f"/sys/bus/pci/devices/{bdf}"):
+        logger.warning(
+            "HCU: %s (from pci_bus_id=%s, logical %s) not found in sysfs; "
+            "pass --numa-node explicitly",
+            bdf,
+            bus,
+            device_id,
+        )
+        return None
+    return bdf
+
+
+def _query_numa_node_for_hcu(device_id: int):
+    """HCU: logical device -> BDF -> ``/sys/bus/pci/devices/<bdf>/numa_node``."""
+    bdf = _hcu_pci_bdf(device_id)
+    if bdf is None:
+        return []
+
+    nodes = _read_pci_numa_node(bdf)
+    if not nodes:
+        logger.warning(
+            "HCU: PCI device %s (logical %s) reports no NUMA affinity; "
+            "check /sys/bus/pci/devices/%s/numa_node",
+            bdf,
+            device_id,
+            bdf,
+        )
+    return nodes
 
 
 def init_threads_binding(
@@ -632,7 +727,7 @@ def _read_pci_numa_node(pci_address: str):
             node = int(f.read().strip())
     except (OSError, ValueError) as e:
         logger.warning(
-            f"Could not read {numa_path}: {e}, skipping NUMA node configuration for XPU"
+            f"Could not read {numa_path}: {e}, skipping NUMA node configuration"
         )
         return []
 
