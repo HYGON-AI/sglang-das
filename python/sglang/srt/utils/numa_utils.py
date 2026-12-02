@@ -63,6 +63,16 @@ def configure_subprocess(server_args: ServerArgs, gpu_id: int):
                 executable, debug_str = _create_numactl_executable(
                     numactl_args=numactl_args
                 )
+                # numactl_args already carries cpunodebind/physcpubind (the
+                # node-cpus ∩ cpuset result) and membind, so one line answers
+                # "which node / which cpus / which memory policy".
+                logger.info(
+                    "NUMA bind: gpu=%s node=%s args=[%s] allowed_cpus=%d",
+                    gpu_id,
+                    numa_node,
+                    numactl_args,
+                    len(os.sched_getaffinity(0)),
+                )
                 if _is_xpu:
                     debug_str += (
                         f", logical_gpu_id={gpu_id}, "
