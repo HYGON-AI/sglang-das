@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import random
 import logging
+import os
 import threading
 from collections import deque
 from contextlib import nullcontext
@@ -54,6 +55,16 @@ if is_npu():
 #########################
 FAKE_BOOTSTRAP_HOST = "2.2.2.2"
 _IS_HIP = is_hip()
+
+
+def uses_mooncake_hip_ipc_aux() -> bool:
+    return (
+        _IS_HIP
+        and envs.MOONCAKE_PROTOCOL.get() == "hip"
+        and os.environ.get("MC_USE_HIP_IPC") == "1"
+        and os.environ.get("MC_FORCE_TCP") != "1"
+        and not envs.SGLANG_MOONCAKE_SEND_AUX_TCP.get()
+    )
 
 
 def poll_and_all_reduce_pp(
@@ -603,6 +614,13 @@ class MetadataBuffers:
             device = "cpu"
         elif envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() == "INTRA_NODE_NVLINK":
             device = "cuda"
+        self.hip_ipc_aux = (
+            get_disagg().disaggregation_transfer_backend == "mooncake"
+            and uses_mooncake_hip_ipc_aux()
+        )
+        if self.hip_ipc_aux:
+            # HIP IPC exports device allocations. AUX travels with KV and state.
+            device = "cuda"
         with (
             torch.cuda.use_mem_pool(self.custom_mem_pool)
             if self.custom_mem_pool
@@ -695,7 +713,15 @@ class MetadataBuffers:
         ptrs = [buf.data_ptr() for buf in bufs]
         data_lens = [buf.nbytes for buf in bufs]
         item_lens = [buf[0].nbytes for buf in bufs]
+        if self.hip_ipc_aux:
+            torch.cuda.current_stream(self.output_ids.device).synchronize()
         return ptrs, data_lens, item_lens
+
+    def clear_bootstrap_room(self, idx: int):
+        self.bootstrap_room[idx] = 0
+        if self.hip_ipc_aux:
+            # Finish clearing the reused slot before advertising it to a peer.
+            torch.cuda.current_stream(self.bootstrap_room.device).synchronize()
 
     def get_buf(self, idx: int):
         sampling_mask_len = None
@@ -846,6 +872,10 @@ class MetadataBuffers:
         self.bootstrap_room[req.metadata_buffer_index, 0] = (
             req.bootstrap_room if req.bootstrap_room is not None else 0
         )
+        if self.hip_ipc_aux:
+            # The Mooncake worker uses its own HIP stream. All row writes must
+            # be visible before it starts copying AUX and publishing Success.
+            torch.cuda.current_stream(self.output_ids.device).synchronize()
 
     def ensure_pd_hidden_pool(
         self,

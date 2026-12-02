@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import ctypes
 import dataclasses
 import json
 
@@ -73,6 +74,7 @@ from sglang.srt.disaggregation.utils import (
     resolve_dcp_dst_entry_indices,
     resolve_state_component_dst_index,
     unpack_state_types,
+    uses_mooncake_hip_ipc_aux,
 )
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
@@ -588,9 +590,37 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """
         regions: List[Tuple[int, int]] = []
         seen: Set[Tuple[int, int]] = set()
+        hip_address_range = None
+        if uses_mooncake_hip_ipc_aux():
+            hip_runtime = ctypes.CDLL("libamdhip64.so")
+            hip_address_range = hip_runtime.hipMemGetAddressRange
+            hip_address_range.argtypes = [
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_void_p,
+            ]
+            hip_address_range.restype = ctypes.c_int
 
         def add(ptrs: List[int], lens: List[int]) -> None:
             for ptr, length in zip(ptrs or [], lens or []):
+                if hip_address_range is not None:
+                    # Keep the tensor view in the wire descriptor and register
+                    # the allocation exported by HIP IPC.
+                    base = ctypes.c_void_p()
+                    size = ctypes.c_size_t()
+                    rc = hip_address_range(
+                        ctypes.byref(base), ctypes.byref(size), ctypes.c_void_p(ptr)
+                    )
+                    if (
+                        rc != 0
+                        or base.value is None
+                        or not base.value <= ptr <= ptr + length <= base.value + size.value
+                    ):
+                        raise RuntimeError(
+                            f"Invalid HIP IPC buffer range: addr={ptr:#x}, "
+                            f"bytes={length}, hip_error={rc}"
+                        )
+                    ptr, length = base.value, size.value
                 if (ptr, length) not in seen:
                     seen.add((ptr, length))
                     regions.append((ptr, length))

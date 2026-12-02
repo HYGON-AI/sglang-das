@@ -97,6 +97,7 @@ if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
 
 logger = logging.getLogger(__name__)
+EARLY_FIRST_TOKEN_ENABLED = envs.SGLANG_PD_EXPERIMENTAL_EARLY_FIRST_TOKEN.get()
 
 DAS_PREFETCH_TRACE_ENABLED = os.environ.get(
     "SGLANG_DAS_PREFETCH_TRACE", ""
@@ -1985,6 +1986,16 @@ class SchedulerDisaggregationPrefillMixin:
                             status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
                         )
                     req.grammar.finished = req.finished()
+                if (
+                    EARLY_FIRST_TOKEN_ENABLED
+                    and self.transfer_backend == TransferBackend.MOONCAKE
+                    and not req.pending_bootstrap
+                    and req.stream
+                    and req.rid.startswith("pd-early-probe-")
+                    and not is_aborted(req)
+                ):
+                    # The experimental proxy reconciles this prefix against D.
+                    self.output_streamer.stream_output([req], req.return_logprob)
             else:
                 # being chunked reqs' prefill is not finished
                 req.inflight_middle_chunks -= 1
