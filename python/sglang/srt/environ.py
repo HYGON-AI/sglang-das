@@ -1793,6 +1793,10 @@ class Envs:
     SGLANG_SET_CPU_AFFINITY = EnvBool(False)
     SGLANG_NUMA_BIND_V2 = EnvBool(True)
     SGLANG_AUTO_NUMA_BIND = EnvBool(True)
+    # HCU (HIP) exposes neither torch.xpu nor NVML, so the historical
+    # auto-detection never ran there. When on, HCU resolves GPU->NUMA through
+    # PCI sysfs; set 0 to restore the pre-fix behaviour (for A/B tests).
+    SGLANG_HCU_AUTO_NUMA_BIND = EnvBool(True)
     SGLANG_CRASH_ON_NUMA_BIND_FAILURE = EnvBool(False)
 
     # ===================================================================
