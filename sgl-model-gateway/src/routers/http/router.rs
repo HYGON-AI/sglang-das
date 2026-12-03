@@ -766,6 +766,23 @@ impl RouterTrait for Router {
             .await
     }
 
+    async fn route_count_tokens(
+        &self,
+        headers: &HeaderMap,
+        body: &serde_json::Value,
+        model_id: &str,
+    ) -> Response {
+        super::proxy_count_tokens(
+            &self.client,
+            &self.worker_registry,
+            headers,
+            body,
+            self.enable_igw.then_some(model_id),
+            false,
+        )
+        .await
+    }
+
     async fn route_completion(
         &self,
         headers: Option<&HeaderMap>,

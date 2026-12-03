@@ -160,6 +160,13 @@ The `--version` (or `-V`) flag displays the version string. Use `--version-verbo
   ```
 Prefill entries accept an optional bootstrap port. PD mode merges prefill metadata with decode outputs and streams results back to the client.
 
+### Anthropic Messages
+
+`POST /v1/messages` accepts text system turns in the `messages` array and
+folds them into the leading system prompt for compatibility with chat templates.
+`POST /v1/messages/count_tokens` applies the same normalization and delegates
+counting to an HTTP SGLang worker (the prefill worker in PD mode).
+
 ### Multi-Model Inference Gateway
 Enable IGW mode to route multiple models through a single router while applying per-model policies:
 ```bash

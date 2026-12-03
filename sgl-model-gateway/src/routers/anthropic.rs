@@ -77,9 +77,9 @@ impl IntoResponse for AnthropicError {
     }
 }
 
-pub fn convert_request(body: Value) -> Result<ConvertedRequest, AnthropicError> {
+pub fn convert_request(mut body: Value) -> Result<ConvertedRequest, AnthropicError> {
     let request = body
-        .as_object()
+        .as_object_mut()
         .ok_or_else(|| AnthropicError::invalid("request body must be a JSON object"))?;
 
     let model = required_string(request, "model")?.to_string();
@@ -88,13 +88,11 @@ pub fn convert_request(body: Value) -> Result<ConvertedRequest, AnthropicError> 
         .and_then(Value::as_u64)
         .filter(|value| *value > 0)
         .ok_or_else(|| AnthropicError::invalid("max_tokens must be a positive integer"))?;
+    fold_inline_system(request)?;
     let messages = request
         .get("messages")
         .and_then(Value::as_array)
-        .ok_or_else(|| AnthropicError::invalid("messages must be an array"))?;
-    if messages.is_empty() {
-        return Err(AnthropicError::invalid("messages must not be empty"));
-    }
+        .expect("fold_inline_system validates messages");
 
     let stream = request
         .get("stream")
@@ -186,6 +184,67 @@ pub fn convert_request(body: Value) -> Result<ConvertedRequest, AnthropicError> 
             raw_thinking_fallback,
         },
     })
+}
+
+/// CountTokens has the same prompt fields as Messages, without max_tokens.
+pub(crate) fn prepare_count_tokens(body: &mut Value) -> Result<String, AnthropicError> {
+    let request = body
+        .as_object_mut()
+        .ok_or_else(|| AnthropicError::invalid("request body must be a JSON object"))?;
+    let model = required_string(request, "model")?.to_string();
+    fold_inline_system(request)?;
+    Ok(model)
+}
+
+fn is_system_turn(message: &Value) -> bool {
+    message.get("role").and_then(Value::as_str) == Some("system")
+}
+
+/// A leading system prompt works with templates that only accept user and
+/// assistant turns in the conversation. Use the same layout for token counts.
+fn fold_inline_system(request: &mut Map<String, Value>) -> Result<(), AnthropicError> {
+    let messages = request
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| AnthropicError::invalid("messages must be an array"))?;
+    if messages.is_empty() {
+        return Err(AnthropicError::invalid("messages must not be empty"));
+    }
+    if !messages.iter().any(is_system_turn) {
+        return Ok(());
+    }
+
+    let (system_turns, conversation): (Vec<_>, Vec<_>) = std::mem::take(messages)
+        .into_iter()
+        .partition(is_system_turn);
+    if conversation.is_empty() {
+        return Err(AnthropicError::invalid(
+            "messages must include a user or assistant turn",
+        ));
+    }
+    *messages = conversation;
+
+    let mut system = request
+        .get("system")
+        .map(|content| content_to_text(content, "system"))
+        .transpose()?
+        .unwrap_or_default();
+    for turn in system_turns {
+        let content = turn
+            .get("content")
+            .ok_or_else(|| AnthropicError::invalid("message content is required"))?;
+        append_text(&mut system, Some(&content_to_text(content, "system")?));
+    }
+    request.insert("system".to_string(), Value::String(system));
+    Ok(())
+}
+
+pub(crate) async fn count_tokens_response(response: Response) -> Response {
+    if response.status().is_success() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    transform_error_response(parts, body).await
 }
 
 fn required_string<'a>(
@@ -1125,6 +1184,60 @@ fn format_sse(event: &str, data: Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folds_inline_system_for_messages_and_count_tokens() {
+        let mut body = json!({
+            "model": "glm53",
+            "system": [{"type": "text", "text": "Initial instructions"}],
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": "Hi"},
+                {"role": "system", "content": "First reminder"},
+                {"role": "system", "content": [{"type": "text", "text": "Second reminder"}]},
+                {"role": "user", "content": "Continue"}
+            ]
+        });
+        let conversation = json!([
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Hi"},
+            {"role": "user", "content": "Continue"}
+        ]);
+        let system = "Initial instructions\nFirst reminder\nSecond reminder";
+        let mut messages_body = body.clone();
+        messages_body["max_tokens"] = json!(64);
+        let chat = serde_json::to_value(convert_request(messages_body).unwrap().chat).unwrap();
+        assert_eq!(
+            chat["messages"][0],
+            json!({"role": "system", "content": system})
+        );
+        assert_eq!(
+            chat["messages"].as_array().unwrap()[1..],
+            conversation.as_array().unwrap()[..]
+        );
+
+        assert_eq!(prepare_count_tokens(&mut body).unwrap(), "glm53");
+        assert_eq!(body["system"], system);
+        assert_eq!(body["messages"], conversation);
+        assert!(body.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn rejects_non_text_inline_system_content() {
+        let mut body = json!({
+            "model": "glm53",
+            "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "system", "content": [{"type": "image"}]}
+            ]
+        });
+        let message_error = convert_request(body.clone()).err().unwrap();
+        let count_error = prepare_count_tokens(&mut body).unwrap_err();
+        assert_eq!(message_error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(count_error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(message_error.message, count_error.message);
+    }
 
     #[test]
     fn converts_anthropic_request_with_system_tools_and_tool_result() {

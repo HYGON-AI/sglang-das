@@ -559,6 +559,21 @@ impl RouterTrait for RouterManager {
         }
     }
 
+    async fn route_count_tokens(
+        &self,
+        headers: &HeaderMap,
+        body: &Value,
+        model_id: &str,
+    ) -> Response {
+        match self.select_router_for_request(Some(headers), Some(model_id)) {
+            Some(router) => router.route_count_tokens(headers, body, model_id).await,
+            None => super::error::not_found(
+                "model_not_found",
+                format!("Model '{model_id}' not found or no router available"),
+            ),
+        }
+    }
+
     async fn route_completion(
         &self,
         headers: Option<&HeaderMap>,
