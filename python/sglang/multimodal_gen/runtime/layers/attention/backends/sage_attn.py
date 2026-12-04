@@ -68,6 +68,9 @@ class SageAttentionImpl(AttentionImpl):
     ) -> None:
         self.causal = causal
         self.softmax_scale = softmax_scale
+        self.packed_trailing_padding = extra_impl_args.get(
+            "packed_trailing_padding", False
+        )
         self.dropout = extra_impl_args.get("dropout_p", 0.0)
         if is_hcu() and self.dropout:
             raise ValueError("HCU SageAttention requires zero dropout.")
@@ -111,16 +114,28 @@ class SageAttentionImpl(AttentionImpl):
             if cu_seqlens_host is not None
             else tuple(int(x) for x in cu_seqlens.tolist())
         )
-        if is_hcu():
-            from sageattention import sageattn_varlen
-
-            if any(right < left for left, right in zip(bounds, bounds[1:])):
-                raise ValueError("packed sequence offsets must be nondecreasing")
-            if query.shape[0] == 0:
-                return torch.empty_like(query)
-            used = _trailing_padding_used_len(
+        hcu = is_hcu()
+        if hcu and any(right < left for left, right in zip(bounds, bounds[1:])):
+            raise ValueError("packed sequence offsets must be nondecreasing")
+        used = (
+            _trailing_padding_used_len(
                 total_tokens=query.shape[0], max_seqlen=max_seqlen, bounds=bounds
             )
+            if self.packed_trailing_padding
+            else None
+        )
+        if used == 0:
+            return torch.zeros_like(query)
+        padded = None
+        if used is not None:
+            padded = torch.zeros_like(query)
+            query, key, value = query[:used], key[:used], value[:used]
+            cu_seqlens, bounds = cu_seqlens[:2], bounds[:2]
+        if hcu:
+            from sageattention import sageattn_varlen
+
+            if query.shape[0] == 0:
+                return torch.empty_like(query)
             if any(right == left for left, right in zip(bounds, bounds[1:])):
                 bounds = tuple(dict.fromkeys(bounds))
                 cu_seqlens = torch.tensor(
@@ -142,17 +157,14 @@ class SageAttentionImpl(AttentionImpl):
                 sm_scale=self.softmax_scale,
             )
             output = output[0] if isinstance(output, (tuple, list)) else output
-            if used is not None:
-                output[used:] = 0
-            return output
-
-        return self._sage_packed(
-            query.contiguous(),
-            key.contiguous(),
-            value.contiguous(),
-            bounds=bounds,
-            max_seqlen=max_seqlen,
-        )
+        else:
+            output = self._sage_packed(
+                query.contiguous(), key.contiguous(), value.contiguous(), bounds=bounds
+            )
+        if padded is not None:
+            padded[:used] = output
+            return padded
+        return output
 
     def _sage_packed(
         self,
@@ -161,29 +173,7 @@ class SageAttentionImpl(AttentionImpl):
         value: torch.Tensor,
         *,
         bounds: tuple[int, ...],
-        max_seqlen: int,
     ) -> torch.Tensor:
-        # MiniMax-H3 packs one live document as bounds=(0, used, total):
-        # [0, used) are real tokens; [used, total) is 64-aligned tail padding.
-        used = _trailing_padding_used_len(
-            total_tokens=query.shape[0],
-            max_seqlen=max_seqlen,
-            bounds=bounds,
-        )
-        if used is not None:
-            live_out = self.forward(
-                query[:used].unsqueeze(0),
-                key[:used].unsqueeze(0),
-                value[:used].unsqueeze(0),
-                None,
-            )[0]
-            if used == query.shape[0]:
-                return live_out
-            # Keep padded tail at zero so downstream masked rows stay inactive.
-            output = torch.zeros_like(query)
-            output[:used] = live_out
-            return output
-
         output = torch.empty_like(query)
         for start, stop in zip(bounds[:-1], bounds[1:]):
             if start == stop:
