@@ -1068,6 +1068,15 @@ def is_gfx95_supported():
         return False
 
 
+@lru_cache(maxsize=None)
+def is_gfx946(device=None) -> bool:
+    """Whether the selected HCU has the gfx946 native attention and GEMM kernels."""
+    if not is_hcu():
+        return False
+    arch = torch.cuda.get_device_properties(device).gcnArchName
+    return arch.split(":")[0] == "gfx946"
+
+
 @lru_cache(maxsize=1)
 def is_gfx938_supported():
     """Whether the device is an HCU gfx938/gfx946 GPU (BW1100/CDNA family)."""
