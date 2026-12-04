@@ -21,6 +21,9 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.dsa.flashmla_backend import (
+    resolve_flashmla_sparse_q_heads,
+)
 from sglang.srt.layers.attention.glm5_next.dequant_k_cache import (
     dequantize_k_cache_paged,
 )
@@ -2493,10 +2496,14 @@ class NativeSparseAttnBackend(
             and self.dsa_index_kpool in (4, 16)
             and self.dsa_index_topk == 2048
         )
+        raw_sparse_prefill_fwd = None
+        flash_mla_sparse_fwd = None
         if not _is_hcu:
             from sgl_kernel.flash_mla import flash_mla_sparse_fwd
         elif use_aiter_sorted_indices:
             import flash_mla.cuda as flash_mla_cuda
+
+            raw_sparse_prefill_fwd = flash_mla_cuda.sparse_prefill_fwd
         else:
             from flash_mla.flash_mla_interface import flash_mla_sparse_fwd
 
@@ -2507,32 +2514,34 @@ class NativeSparseAttnBackend(
         # When using TP, num_heads might be smaller (e.g., 256//8=32)
         num_tokens, num_heads, head_dim = q_all.shape
 
-        # Determine required padding based on GPU architecture (use cached value)
-        required_padding = 128 if self.device_sm_major >= 10 else 64
-        need_padding = num_heads % required_padding != 0
+        need_hcu_rope_dim_pad = (
+            _is_hcu
+            and self.dsa_kv_cache_store_fp8
+            and self.qk_rope_head_dim == 0
+            and not use_hcu_fp8_no_rope_512
+        )
+        kernel_head_dim = (
+            head_dim + 64
+            if need_hcu_rope_dim_pad and head_dim == v_head_dim
+            else head_dim
+        )
 
-        hcu_padded_q_heads = False
-        if _is_hcu and need_padding:
-            assert required_padding % num_heads == 0, (
-                f"num_heads {num_heads} cannot be padded to {required_padding}. "
-                f"TP size may be too large for this model."
-            )
+        required_padding = resolve_flashmla_sparse_q_heads(
+            num_heads,
+            is_hcu=_is_hcu,
+            device_sm_major=self.device_sm_major,
+            head_dim=kernel_head_dim,
+            v_head_dim=v_head_dim,
+            dtype=q_all.dtype,
+            kv_dtype=kv_cache.dtype,
+            device=q_all.device,
+            has_sink=False,
+            raw_sparse_prefill_fwd=raw_sparse_prefill_fwd,
+            flash_mla_sparse_fwd=flash_mla_sparse_fwd,
+        )
+        need_padding = required_padding != num_heads
 
-            # HCU FlashMLA sparse prefill has the same head-count restriction as
-            # decode; TP8 leaves GLM5-Next with only 4 local q heads, so pad to
-            # the supported head variant and trim the output below.
-            q_padded = q_all.new_zeros((num_tokens, required_padding, head_dim))
-            q_padded[:, :num_heads, :] = q_all
-            q_input = q_padded
-            hcu_padded_q_heads = True
-        elif _is_hcu:
-            q_input = q_all
-        elif need_padding:
-            assert required_padding % num_heads == 0, (
-                f"num_heads {num_heads} cannot be padded to {required_padding}. "
-                f"TP size may be too large for this model."
-            )
-
+        if need_padding:
             # Pad q to required size
             q_padded = q_all.new_zeros((num_tokens, required_padding, head_dim))
             q_padded[:, :num_heads, :] = q_all
@@ -2540,12 +2549,7 @@ class NativeSparseAttnBackend(
         else:
             q_input = q_all
 
-        if (
-            _is_hcu
-            and self.dsa_kv_cache_store_fp8
-            and self.qk_rope_head_dim == 0
-            and not use_hcu_fp8_no_rope_512
-        ):
+        if need_hcu_rope_dim_pad:
             if q_input.shape[-1] == v_head_dim:
                 q_padded = q_input.new_zeros(
                     *q_input.shape[:-1],
@@ -2579,11 +2583,11 @@ class NativeSparseAttnBackend(
         # indices shape must be (s_q, h_kv=1, topk), keep h_kv=1 unchanged
         indices_input = page_table_1.unsqueeze(1)
 
-        if use_aiter_sorted_indices:
+        if raw_sparse_prefill_fwd is not None:
             # Aiter's RAGGED KPool path already sorted the expanded token
             # indices during TopK writeback, so bypass FlashMLA's duplicate
             # Python-wrapper sort.
-            o, _, _ = flash_mla_cuda.sparse_prefill_fwd(
+            o, _, _ = raw_sparse_prefill_fwd(
                 q_input,
                 kv_cache,
                 indices_input,
@@ -2602,8 +2606,8 @@ class NativeSparseAttnBackend(
             )
 
         # Trim output back to original num_heads if we padded
-        if ((not _is_hcu) and need_padding) or hcu_padded_q_heads:
-            o = o[:, :num_heads, :]
+        if need_padding:
+            o = o[:, :num_heads, :].contiguous() if _is_hcu else o[:, :num_heads, :]
 
         return o
 
