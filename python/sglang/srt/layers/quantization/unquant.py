@@ -545,6 +545,22 @@ def _empty_xpu_moe_expert_weight(
     return torch.empty(num_experts, n_dim, k_dim + pad, dtype=dtype)[:, :, :k_dim]
 
 
+class BoltOpsBF16LinearMethod(UnquantizedLinearMethod):
+    def apply(self, layer, x, bias=None):
+        if x.dtype != torch.bfloat16:
+            return super().apply(layer, x, bias)
+        from boltops.gemm.gemm_a16w16 import gemm_a16w16
+
+        y = gemm_a16w16(
+            x.reshape(-1, x.shape[-1]),
+            layer.weight,
+            bias=bias,
+            dtype=x.dtype,
+            backend="triton",
+        )
+        return y.view(*x.shape[:-1], layer.weight.shape[0])
+
+
 class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
     """MoE method without quantization."""
 
