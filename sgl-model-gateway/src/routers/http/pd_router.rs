@@ -1624,6 +1624,23 @@ impl RouterTrait for PDRouter {
         self.execute_dual_dispatch(headers, body, context).await
     }
 
+    async fn route_count_tokens(
+        &self,
+        headers: &HeaderMap,
+        body: &Value,
+        model_id: &str,
+    ) -> Response {
+        super::proxy_count_tokens(
+            &self.client,
+            &self.worker_registry,
+            headers,
+            body,
+            self.enable_igw.then_some(model_id),
+            true,
+        )
+        .await
+    }
+
     async fn route_completion(
         &self,
         headers: Option<&HeaderMap>,

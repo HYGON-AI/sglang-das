@@ -212,6 +212,22 @@ async fn v1_messages(
     anthropic::transform_response(response, converted.response_config).await
 }
 
+async fn v1_messages_count_tokens(
+    State(state): State<Arc<AppState>>,
+    headers: http::HeaderMap,
+    Json(mut body): Json<Value>,
+) -> Response {
+    let model = match anthropic::prepare_count_tokens(&mut body) {
+        Ok(model) => model,
+        Err(error) => return error.into_response(),
+    };
+    let response = state
+        .router
+        .route_count_tokens(&headers, &body, &model)
+        .await;
+    anthropic::count_tokens_response(response).await
+}
+
 async fn v1_completions(
     State(state): State<Arc<AppState>>,
     headers: http::HeaderMap,
@@ -565,6 +581,7 @@ pub fn build_app(
         .route("/generate", post(generate))
         .route("/v1/chat/completions", post(v1_chat_completions))
         .route("/v1/messages", post(v1_messages))
+        .route("/v1/messages/count_tokens", post(v1_messages_count_tokens))
         .route("/v1/completions", post(v1_completions))
         .route("/v1/rerank", post(v1_rerank))
         .route("/v1/responses", post(v1_responses))

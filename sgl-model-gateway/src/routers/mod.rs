@@ -99,6 +99,18 @@ pub trait RouterTrait: Send + Sync + Debug {
         model_id: Option<&str>,
     ) -> Response;
 
+    async fn route_count_tokens(
+        &self,
+        _headers: &HeaderMap,
+        _body: &serde_json::Value,
+        _model_id: &str,
+    ) -> Response {
+        error::not_implemented(
+            "count_tokens_unsupported",
+            "CountTokens requires an HTTP SGLang worker",
+        )
+    }
+
     /// Route a completion request
     async fn route_completion(
         &self,
