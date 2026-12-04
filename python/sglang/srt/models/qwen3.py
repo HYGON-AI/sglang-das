@@ -187,7 +187,6 @@ class Qwen3Attention(nn.Module):
             prefix=add_prefix("attn", prefix),
         )
         self.alt_stream = alt_stream
-        self.page_size = 64
         self.layer_id = layer_id
         if get_server_args().kv_cache_dtype == "fp8_e4m3":
             self.kv_cache_dtype = torch.float8_e4m3fn
@@ -222,7 +221,8 @@ class Qwen3Attention(nn.Module):
                 # Persist the converted cache so we don't re-copy/re-allocate
                 # on every forward when the original buffer starts on CPU.
                 self.rotary_emb.cos_sin_cache = cos_sin_cache
-            k_buffer, v_buffer = get_token_to_kv_pool().get_kv_buffer(self.layer_id)
+            kv_pool = get_token_to_kv_pool()
+            k_buffer, v_buffer = kv_pool.get_kv_buffer(self.layer_id)
 
             q, k, v = rms_rotary_embedding_fuse_with_kv_store(
                 positions,
@@ -231,7 +231,7 @@ class Qwen3Attention(nn.Module):
                 v,
                 cos_sin_cache,
                 self.head_dim,
-                self.page_size,
+                kv_pool.page_size,
                 k_buffer,
                 v_buffer,
                 forward_batch.out_cache_loc,
