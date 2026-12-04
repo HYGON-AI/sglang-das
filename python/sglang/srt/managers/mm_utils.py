@@ -45,6 +45,7 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 from sglang.srt.utils import flatten_nested_list, print_warning_once
+from sglang.srt.utils.common import is_gfx946
 from sglang.srt.utils.stale_shm_cleanup import make_shm_name
 from sglang.utils import logger
 
@@ -495,6 +496,15 @@ def embed_mm_inputs(
         range(len(embeddings)), modalities, embeddings, masks
     ):
         if embedding is None or mask is None:
+            continue
+        if use_deepstack.get(modality) and is_gfx946(input_embeds.device):
+            # Each true mask element selects a complete row in both tensors.
+            rows = mask.squeeze(-1).nonzero(as_tuple=True)[0]
+            nrows = rows.numel()
+            input_embeds.index_copy_(0, rows, embedding[:nrows].to(input_embeds))
+            input_deepstack_embeds.index_copy_(
+                0, rows, deepstack_embeddings[i][:nrows].to(input_deepstack_embeds)
+            )
             continue
         _scatter(input_embeds, mask, embedding)
         if use_deepstack.get(modality, None):
