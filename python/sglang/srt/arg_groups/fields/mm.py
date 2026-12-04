@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from typing import Annotated as A
 from typing import (
@@ -90,6 +91,19 @@ class Mm(msgspec.Struct):
         "Maximum size in MiB for one client-supplied remote media download. "
         "The limit is enforced while streaming; set to 0 to disable it.",
     ] = 64
+    allow_local_media_files: A[
+        bool,
+        Arg(
+            help=(
+                "Allow client media to name local files (bare filesystem paths "
+                "or file:// URLs). Enabled by default for backward "
+                "compatibility; use --no-allow-local-media-files to reject "
+                "them, which prevents requests from reading arbitrary files on "
+                "the server."
+            ),
+            action=argparse.BooleanOptionalAction,
+        ),
+    ] = True
     mm_preprocess_cache_size_mb: A[
         Optional[int],
         Arg(

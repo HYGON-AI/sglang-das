@@ -5,6 +5,7 @@ from typing import Optional
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Modality
+from sglang.srt.utils.common import local_media_files_allowed
 
 
 def create_part_req_id(original_req_id: str, part_idx: int) -> str:
@@ -43,7 +44,9 @@ def _video_size_bytes(url) -> Optional[int]:
             if url.startswith("data:"):
                 return len(url)
             path = url[len("file://") :] if url.startswith("file://") else url
-            if os.path.isfile(path):
+            # Client-named local files are gated: sizing them leaks existence
+            # and size of arbitrary server files.
+            if local_media_files_allowed() and os.path.isfile(path):
                 return os.path.getsize(path)
     except Exception:
         pass
