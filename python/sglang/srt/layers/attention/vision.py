@@ -47,6 +47,7 @@ from sglang.srt.utils import (
     print_info_once,
     use_intel_xpu_backend,
 )
+from sglang.srt.utils.common import is_gfx946
 from sglang.srt.utils.multi_stream_utils import (
     maybe_execute_in_parallel,
     with_multi_stream,
@@ -601,6 +602,9 @@ class VisionFlash3Attention(nn.Module):
         )
         if s_aux is not None:
             fa_kwargs["sinks"] = s_aux
+        if is_gfx946(q.device):
+            # The gfx946 FA varlen kernel requires dense inputs, including V from packed QKV.
+            q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
         output = flash_attn_func(q, k, v, **fa_kwargs)
 
         return output
