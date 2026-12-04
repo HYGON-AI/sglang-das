@@ -81,6 +81,7 @@ from sglang.srt.layers.attention.dsa.flashmla_backend import (
     can_fuse_flashmla_metadata,
     get_flashmla_op,
     refresh_flashmla_metadata,
+    resolve_flashmla_sparse_q_heads,
     wrap_flashmla_metadata_result,
 )
 from sglang.srt.layers.attention.dsa.forward_batch_utils import (
@@ -3029,22 +3030,32 @@ class DeepseekSparseAttnBackend(
         # When using TP, num_heads might be smaller (e.g., 256//8=32)
         num_tokens, num_heads, head_dim = q_all.shape
 
-        # The CUDA kernels require Hopper/Blackwell head padding. HCU's
-        # external FlashMLA implementation accepts the native TP head count.
-        if _is_hcu:
-            required_padding = num_heads
-            need_padding = False
-        else:
-            # Determine required padding based on GPU architecture (use cached value)
-            required_padding = 128 if self.device_sm_major >= 10 else 64
-            need_padding = num_heads % required_padding != 0
+        raw_sparse_prefill_fwd = None
+        if _is_hcu and indices_are_sorted and attn_sink is None:
+            from flash_mla import flash_mla_interface
 
-        if need_padding:
-            assert required_padding % num_heads == 0, (
-                f"num_heads {num_heads} cannot be padded to {required_padding}. "
-                f"TP size may be too large for this model."
+            raw_sparse_prefill_fwd = getattr(
+                getattr(flash_mla_interface, "flash_mla_cuda", None),
+                "sparse_prefill_fwd",
+                None,
             )
 
+        required_padding = resolve_flashmla_sparse_q_heads(
+            num_heads,
+            is_hcu=_is_hcu,
+            device_sm_major=self.device_sm_major,
+            head_dim=head_dim,
+            v_head_dim=v_head_dim,
+            dtype=q_all.dtype,
+            kv_dtype=kv_cache.dtype,
+            device=q_all.device,
+            has_sink=attn_sink is not None,
+            raw_sparse_prefill_fwd=raw_sparse_prefill_fwd,
+            flash_mla_sparse_fwd=flash_mla_sparse_fwd,
+        )
+        need_padding = required_padding != num_heads
+
+        if need_padding:
             # Pad q to required size
             q_padded = q_all.new_zeros((num_tokens, required_padding, head_dim))
             q_padded[:, :num_heads, :] = q_all
@@ -3076,16 +3087,6 @@ class DeepseekSparseAttnBackend(
             # they ever diverge.
             topk_length = None
 
-        raw_sparse_prefill_fwd = None
-        if _is_hcu and indices_are_sorted and sink_input is None:
-            from flash_mla import flash_mla_interface
-
-            raw_sparse_prefill_fwd = getattr(
-                getattr(flash_mla_interface, "flash_mla_cuda", None),
-                "sparse_prefill_fwd",
-                None,
-            )
-
         if raw_sparse_prefill_fwd is not None:
             o, _, _ = raw_sparse_prefill_fwd(
                 q_input,
@@ -3109,7 +3110,7 @@ class DeepseekSparseAttnBackend(
 
         # Trim output back to original num_heads if we padded
         if need_padding:
-            o = o[:, :num_heads, :]
+            o = o[:, :num_heads, :].contiguous() if _is_hcu else o[:, :num_heads, :]
 
         return o
 
