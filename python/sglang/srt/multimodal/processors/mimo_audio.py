@@ -16,14 +16,6 @@ from sglang.srt.utils import common
 from sglang.utils import logger
 
 try:
-    from torchcodec.decoders import AudioDecoder
-except ImportError:
-    logger.warning(
-        "torchcodec is not installed; audio inputs will fail at request time"
-    )
-    AudioDecoder = None
-
-try:
     import torchaudio
     from torchaudio.transforms import MelSpectrogram
 except ImportError:
@@ -175,6 +167,14 @@ class MiMoAudioPipeline:
         if isinstance(audio, tuple):
             waveform, original_sr = audio
         else:
+            # Processor discovery also runs for text and images. Only encoded audio needs TorchCodec.
+            try:
+                from torchcodec.decoders import AudioDecoder
+            except (ImportError, OSError, RuntimeError) as e:
+                raise RuntimeError(
+                    "MiMo audio decoding requires a working TorchCodec installation."
+                ) from e
+
             if isinstance(audio, bytes):
                 file = io.BytesIO(audio)
             elif isinstance(audio, str):
@@ -203,10 +203,6 @@ class MiMoAudioPipeline:
                         raise
                 else:
                     file = audio
-            if AudioDecoder is None:
-                raise RuntimeError(
-                    "torchcodec is required for audio decoding; install with `pip install torchcodec`."
-                )
             try:
                 samples = AudioDecoder(file).get_all_samples()
             except RuntimeError as e:
