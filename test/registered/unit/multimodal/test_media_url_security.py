@@ -225,6 +225,39 @@ class TestLocalMediaFilePolicy(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "disabled"):
                     call()
 
+    def test_processor_init_preserves_disabled_policy(self):
+        from sglang.srt.multimodal.processors.base_processor import (
+            BaseMultimodalProcessor,
+        )
+
+        class Processor(BaseMultimodalProcessor):
+            async def process_mm_data_async(self, *args, **kwargs):
+                pass
+
+        class StopProcessorInit(Exception):
+            pass
+
+        class MmConfig:
+            allowed_media_domains = []
+            media_url_max_file_size_mb = 64
+            allow_local_media_files = False
+
+            @property
+            def mm_feature_transport(self):
+                raise StopProcessorInit
+
+        configure_media_url_security([], 64, False)
+        with patch(
+            "sglang.srt.multimodal.processors.base_processor.get_mm",
+            return_value=MmConfig(),
+        ):
+            with self.assertRaises(StopProcessorInit):
+                Processor(None, None, None, None)
+
+        self.assertFalse(local_media_files_allowed())
+        with self.assertRaisesRegex(ValueError, "disabled"):
+            get_image_bytes(f"file://{self.local_file}")
+
     def test_policy_can_be_re_enabled(self):
         configure_media_url_security([], 64, False)
         with self.assertRaises(ValueError):
