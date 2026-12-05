@@ -2875,6 +2875,11 @@ def select_experts(
     get_global_expert_distribution_recorder().on_select_experts(
         topk_ids=recorder_topk_ids
     )
+    # HCU's fused top-k emits the sentinel id num_experts for a routing row that
+    # is all-NaN/-inf; the MoE kernel then indexes one expert stride past the
+    # weight buffer and the device faults. Clamp on device (no CPU sync).
+    if topk_ids is not None and topk_ids.numel() > 0:
+        topk_ids.clamp_(max=router_logits.shape[-1] - 1)
 
     # ===== TO BE REFACTORED ====
     if packed_topk is not None:
