@@ -274,8 +274,21 @@ class Conv3dLayer(BaseFusedOp):
         x = x.unfold(2, K1, K1).unfold(3, K2, K2).unfold(4, K3, K3)
         N, Dp, Hp, Wp = x.shape[0], x.shape[2], x.shape[3], x.shape[4]
         x = x.permute(0, 2, 3, 4, 1, 5, 6, 7).reshape(N, Dp, Hp, Wp, -1)
-        x = F.linear(x, self.weight.reshape(self.out_channels, -1), self.bias)
-        return x.permute(0, 4, 1, 2, 3)
+        weight = self.weight.reshape(self.out_channels, -1)
+        result = None
+        if x.is_cuda:
+            from sglang.srt.layers.quantization.unquant import (
+                Bf16GemmBackend,
+                get_bf16_gemm_backend,
+            )
+
+            if get_bf16_gemm_backend() == Bf16GemmBackend.BOLTOPS_AUTO:
+                from sglang.srt.layers.quantization.boltops_gluon import boltops_linear
+
+                result = boltops_linear(x, weight, self.bias)
+        if result is None:
+            result = F.linear(x, weight, self.bias)
+        return result.permute(0, 4, 1, 2, 3)
 
     def _forward_conv(self, x: torch.Tensor) -> torch.Tensor:
         if self.padding_mode != "zeros":
