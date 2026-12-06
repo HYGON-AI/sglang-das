@@ -898,9 +898,20 @@ class LogitsProcessor(nn.Module):
                     hidden_states.bfloat16(), lm_head.weight.T.bfloat16()
                 )
             else:
-                logits = torch.matmul(
-                    hidden_states.to(lm_head.weight.dtype), lm_head.weight.T
-                )
+                x = hidden_states.to(lm_head.weight.dtype)
+                if x.is_cuda:
+                    from sglang.srt.layers.quantization.unquant import (
+                        Bf16GemmBackend,
+                        get_bf16_gemm_backend,
+                    )
+
+                    if get_bf16_gemm_backend() == Bf16GemmBackend.BOLTOPS_AUTO:
+                        from sglang.srt.layers.quantization.boltops_gluon import boltops_linear
+
+                        result = boltops_linear(x, lm_head.weight)
+                        if result is not None:
+                            return result
+                logits = torch.matmul(x, lm_head.weight.T)
         else:
             # GGUF models
             # TODO: use weight_packed_linear for GGUF models
