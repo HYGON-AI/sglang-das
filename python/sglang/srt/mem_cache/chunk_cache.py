@@ -7,9 +7,11 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.allocator.hisparse import (
     DeepSeekV4HiSparseTokenToKVPoolAllocator,
 )
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
@@ -49,6 +51,14 @@ class ChunkCache(BasePrefixCache):
         else:
             self.device = torch.device("cpu")
 
+        # Only a private, normally retired request on the plain paged cache owns
+        # every page in this row. Keep the general deduplication path for other caches.
+        self._use_owned_page_segments = (
+            envs.SGLANG_KV_FREE_OWNED_SEGMENTS.get()
+            and type(self) is ChunkCache
+            and type(self.token_to_kv_pool_allocator) is PagedTokenToKVPoolAllocator
+            and not params.is_eagle
+        )
         self.protected_size_ = 0
 
     def is_chunk_cache(self) -> bool:
@@ -84,7 +94,19 @@ class ChunkCache(BasePrefixCache):
         kv_indices = self.req_to_token_pool.req_to_token[
             req.req_pool_idx, req.cache_protected_len : kv_len_to_handle
         ]
-        self.token_to_kv_pool_allocator.free(kv_indices)
+        if (
+            self._use_owned_page_segments
+            and req.cache_protected_len == 0
+            and req.finished_reason is not None
+            and req.finished_reason.to_json()["type"] in ("length", "stop")
+            and req.session is None
+            and req.bootstrap_room is None
+            and not req.is_retracted
+            and not getattr(req, "external_kv_abort_requested", False)
+        ):
+            self.token_to_kv_pool_allocator.free_segment(kv_indices, start_pos=0)
+        else:
+            self.token_to_kv_pool_allocator.free(kv_indices)
 
     def cache_unfinished_req(self, req: Req, chunked=False):
         kv_indices = self.req_to_token_pool.req_to_token[
