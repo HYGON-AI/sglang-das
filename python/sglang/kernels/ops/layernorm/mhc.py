@@ -510,7 +510,7 @@ def mhc_pre_gemm_sqrsum_tilelang(
     ENABLE_PDL = is_arch_support_pdl()
     with T.Kernel(T.ceildiv(num_tokens, token_block)) as px:
         out_frag = T.alloc_fragment((token_block, 32), T.float32)
-        sqrsum_part = T.alloc_fragment((token_block, 4), T.float32)
+        sqrsum_part = T.alloc_fragment((token_block, 8), T.float32)
         T.clear(out_frag)
         T.clear(sqrsum_part)
         if ENABLE_PDL:
@@ -586,7 +586,7 @@ def mhc_pre_gemm_sqrsum_splitk_kernel(
             bz,
         ):
             out_frag = T.alloc_fragment((token_block, 32), T.float32)
-            sq_part4 = T.alloc_fragment((token_block, 4), T.float32)
+            sq_part4 = T.alloc_fragment((token_block, 8), T.float32)
             T.clear(out_frag)
             T.clear(sq_part4)
 
