@@ -766,6 +766,21 @@ impl RouterTrait for Router {
             .await
     }
 
+    async fn route_anthropic_chat(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: &ChatCompletionRequest,
+        model_id: Option<&str>,
+    ) -> Response {
+        if body.stream {
+            let req = super::ContinuousUsageChatRequest(body);
+            self.route_typed_request(headers, &req, "/v1/chat/completions", model_id)
+                .await
+        } else {
+            self.route_chat(headers, body, model_id).await
+        }
+    }
+
     async fn route_completion(
         &self,
         headers: Option<&HeaderMap>,

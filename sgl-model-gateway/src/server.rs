@@ -203,7 +203,7 @@ async fn v1_messages(
     };
     let response = state
         .router
-        .route_chat(
+        .route_anthropic_chat(
             Some(&headers),
             &converted.chat,
             Some(&converted.response_config.model),

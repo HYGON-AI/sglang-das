@@ -746,37 +746,56 @@ impl AnthropicStreamConverter {
         self.update_usage(chunk.get("usage"));
 
         let mut events = Vec::new();
-        self.ensure_message_start(&mut events);
-        if let Some(choice) = chunk
+        let choice = chunk
             .get("choices")
             .and_then(Value::as_array)
-            .and_then(|choices| choices.first())
+            .and_then(|choices| choices.first());
+        let delta = choice
+            .and_then(|choice| choice.get("delta"))
+            .and_then(Value::as_object);
+
+        let reasoning = if self.config.include_thinking {
+            delta
+                .and_then(|delta| delta.get("reasoning_content"))
+                .and_then(Value::as_str)
+                .filter(|reasoning| !reasoning.is_empty())
+        } else {
+            None
+        };
+        let text = delta
+            .and_then(|delta| delta.get("content"))
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty());
+        let tool_calls = delta
+            .and_then(|delta| delta.get("tool_calls"))
+            .and_then(Value::as_array)
+            .filter(|tool_calls| !tool_calls.is_empty());
+
+        // Defer message_start past the initial role-only chunk (where usage is
+        // still null) until prompt usage or real delta payload arrives.
+        let has_payload = reasoning.is_some() || text.is_some() || tool_calls.is_some();
+        if has_payload || self.input_tokens > 0 {
+            self.ensure_message_start(&mut events);
+        }
+
+        if let Some(reasoning) = reasoning {
+            self.structured_thinking_seen = true;
+            self.flush_raw_thinking_buffer(&mut events);
+            self.push_thinking(reasoning, &mut events);
+        }
+        if let Some(text) = text {
+            self.push_text(text, &mut events);
+        }
+        if let Some(tool_calls) = tool_calls {
+            for tool_call in tool_calls {
+                self.push_tool_call(tool_call, &mut events);
+            }
+        }
+        if let Some(reason) = choice
+            .and_then(|choice| choice.get("finish_reason"))
+            .and_then(Value::as_str)
         {
-            if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
-                if self.config.include_thinking {
-                    if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str)
-                    {
-                        if !reasoning.is_empty() {
-                            self.structured_thinking_seen = true;
-                            self.flush_raw_thinking_buffer(&mut events);
-                            self.push_thinking(reasoning, &mut events);
-                        }
-                    }
-                }
-                if let Some(text) = delta.get("content").and_then(Value::as_str) {
-                    if !text.is_empty() {
-                        self.push_text(text, &mut events);
-                    }
-                }
-                if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
-                    for tool_call in tool_calls {
-                        self.push_tool_call(tool_call, &mut events);
-                    }
-                }
-            }
-            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-                self.finish_reason = Some(reason.to_string());
-            }
+            self.finish_reason = Some(reason.to_string());
         }
         events
     }
@@ -1390,6 +1409,141 @@ mod tests {
         assert_eq!(
             delta["usage"],
             json!({"input_tokens": 4, "output_tokens": 1})
+        );
+    }
+
+    #[test]
+    fn defers_message_start_past_role_chunk_for_continuous_usage() {
+        let mut converter = AnthropicStreamConverter::new(ResponseConfig {
+            model: "glm53".to_string(),
+            stream: true,
+            include_thinking: true,
+            raw_thinking_fallback: false,
+        });
+        let role_events = converter.push_data(
+            &json!({
+                "id": "chatcmpl-137",
+                "model": "glm53",
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}],
+                "usage": null
+            })
+            .to_string(),
+        );
+        assert!(role_events.is_empty());
+
+        let mut events = converter.push_data(
+            &json!({
+                "id": "chatcmpl-137",
+                "model": "glm53",
+                "choices": [{"index": 0, "delta": {"reasoning_content": "The"}, "finish_reason": null}],
+                "usage": {"prompt_tokens": 137, "completion_tokens": 1, "total_tokens": 138}
+            })
+            .to_string(),
+        );
+        events.extend(
+            converter.push_data(
+                &json!({
+                    "choices": [{"index": 0, "delta": {"content": "OK"}, "finish_reason": null}],
+                    "usage": {"prompt_tokens": 137, "completion_tokens": 2, "total_tokens": 139}
+                })
+                .to_string(),
+            ),
+        );
+        events.extend(
+            converter.push_data(
+                &json!({
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                })
+                .to_string(),
+            ),
+        );
+        events.extend(
+            converter.push_data(
+                &json!({
+                    "choices": [],
+                    "usage": {"prompt_tokens": 137, "completion_tokens": 2, "total_tokens": 139}
+                })
+                .to_string(),
+            ),
+        );
+        events.extend(converter.push_data("[DONE]"));
+
+        let starts: Vec<Value> = events
+            .iter()
+            .filter_map(|event| event.strip_prefix("event: message_start\ndata: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0]["message"]["id"], "msg_137");
+        assert_eq!(
+            starts[0]["message"]["usage"],
+            json!({"input_tokens": 137, "output_tokens": 0})
+        );
+        let delta = events
+            .iter()
+            .find_map(|event| event.strip_prefix("event: message_delta\ndata: "))
+            .unwrap();
+        let delta: Value = serde_json::from_str(delta).unwrap();
+        assert_eq!(
+            delta["usage"],
+            json!({"input_tokens": 137, "output_tokens": 2})
+        );
+    }
+
+    #[test]
+    fn preserves_message_start_input_tokens_for_empty_completion() {
+        let mut converter = AnthropicStreamConverter::new(ResponseConfig {
+            model: "glm53".to_string(),
+            stream: true,
+            include_thinking: true,
+            raw_thinking_fallback: false,
+        });
+        assert!(converter
+            .push_data(
+                &json!({
+                    "id": "chatcmpl-empty",
+                    "model": "glm53",
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}],
+                    "usage": null
+                })
+                .to_string(),
+            )
+            .is_empty());
+        assert!(converter
+            .push_data(
+                &json!({
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                })
+                .to_string(),
+            )
+            .is_empty());
+
+        let mut events = converter.push_data(
+            &json!({
+                "choices": [],
+                "usage": {"prompt_tokens": 88, "completion_tokens": 0}
+            })
+            .to_string(),
+        );
+        events.extend(converter.push_data("[DONE]"));
+
+        let start = events
+            .iter()
+            .find_map(|event| event.strip_prefix("event: message_start\ndata: "))
+            .unwrap();
+        let start: Value = serde_json::from_str(start).unwrap();
+        assert_eq!(
+            start["message"]["usage"],
+            json!({"input_tokens": 88, "output_tokens": 0})
+        );
+        let delta = events
+            .iter()
+            .find_map(|event| event.strip_prefix("event: message_delta\ndata: "))
+            .unwrap();
+        let delta: Value = serde_json::from_str(delta).unwrap();
+        assert_eq!(
+            delta["usage"],
+            json!({"input_tokens": 88, "output_tokens": 0})
         );
     }
 
