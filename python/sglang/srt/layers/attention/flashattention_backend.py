@@ -42,15 +42,22 @@ if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
 
+from flash_attn import flash_attn_with_kvcache as native_flash_attn_with_kvcache
 from sgl_kernel import merge_state_v2
 
 # from sglang.kernels.ops.attention.flash_attention import (
 #     flash_attn_varlen_func,
 #     flash_attn_with_kvcache,
 # )
-from sglang.srt.layers.attention.flashattention_interface import flash_attn_varlen_func, flash_attn_with_kvcache, vllm_flash_attn_varlen_func, vllm_flash_attn_with_kvcache
+from sglang.srt.layers.attention.flashattention_interface import (
+    flash_attn_varlen_func,
+    flash_attn_with_kvcache,
+    vllm_flash_attn_varlen_func,
+    vllm_flash_attn_with_kvcache,
+)
 from flash_attn import varlen_fwd_unified
 from sglang.srt.utils import get_bool_env_var
+from sglang.srt.utils.common import is_gfx946
 _use_fused_rmsnorm_rope = get_bool_env_var("SGLANG_USE_FUSED_RMSNORM_ROPE")
 _use_varlen_fwd_unified_fa = get_bool_env_var("SGLANG_USE_VARLEN_FWD_UNIFIED")
 _use_fused_bailing_rms_rotary = get_bool_env_var("SGLANG_USE_FUSED_RMS_ROTARY")
@@ -320,6 +327,18 @@ class FlashAttentionBackend(AttentionBackend):
         # HCU uses its established FlashAttention interface and must not
         # select CUDA-only FA3/FA4 wrappers.
         self.fa_impl_ver = fa_impl_ver
+        self._use_native_fp8_kvcache = (
+            is_gfx946(self.device)
+            and fa_impl_ver == 3
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.kv_cache_is_mxfp8
+            and not self._use_hcu_legacy_layout
+            and getattr(kv_pool, "kv_cache_layout", None) == "nhd"
+            # Scope validated on gfx946 for end-to-end inference.
+            and model_runner.ps.tp_size == 1
+            and model_runner.model_config.head_dim == 128
+            and not model_runner.server_args.speculative_algorithm
+        )
         if is_hcu():
             self._get_scheduler_metadata = None
         elif self.fa_impl_ver == 3:
@@ -401,6 +420,23 @@ class FlashAttentionBackend(AttentionBackend):
         # scheduler_metadata unset uses the existing per-layer metadata path.
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute(server_args)
+        )
+
+    def _native_fp8_kv_args(
+        self, layer, key_cache, value_cache, page_table, cache_seqlens
+    ):
+        # Q uses unit scale; the cache reader must invert the writer's K/V scales.
+        return dict(
+            k_cache=key_cache,
+            v_cache=value_cache,
+            block_table=page_table,
+            cache_seqlens=cache_seqlens,
+            max_seqlen_k=page_table.shape[1] * key_cache.shape[1],
+            layout="bshd",
+            softmax_scale=layer.scaling,
+            q_descale=self.k_scale,
+            k_descale=self.k_scale if layer.k_scale is None else layer.k_scale,
+            v_descale=self.v_scale if layer.v_scale is None else layer.v_scale,
         )
 
     def _compute_scheduler_metadata(
@@ -1675,30 +1711,49 @@ class FlashAttentionBackend(AttentionBackend):
                     q_metadata_num_tokens = int(cu_seqlens_q[-1].item())
                     if q.shape[0] > q_metadata_num_tokens:
                         q_for_attn = q[:q_metadata_num_tokens]
-                result = flash_attn_with_kvcache(
-                    q=q_for_attn.contiguous().view(
-                        -1, layer.tp_q_head_num, layer.head_dim
-                    ),
-                    k_cache=key_cache,
-                    v_cache=value_cache,
-                    page_table=page_table,
-                    cache_seqlens=cache_seqlens,
-                    cu_seqlens_q=cu_seqlens_q,
-                    cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
-                    max_seqlen_q=max_seqlen_q,
-                    softmax_scale=layer.scaling,
-                    causal=False if use_cascade_attn else causal,
-                    window_size=window_size,
-                    softcap=layer.logit_cap,
-                    return_softmax_lse=(
-                        use_cascade_attn or forward_batch.mha_return_lse
-                    ),
-                    num_splits=self.num_splits,
-                    out=_fa_out,
-                    ver=self.fa_impl_ver,
-                    **({"layout": "bhsd"} if self._use_hcu_bhsd else {}),
-                    **kwargs,
-                )
+                if self._use_native_fp8_kvcache and not layer.logit_cap:
+                    q_native = q_for_attn.reshape(-1, layer.tp_q_head_num, layer.head_dim)
+                    result = native_flash_attn_with_kvcache(
+                        q=q_native.contiguous().to(self.kv_cache_dtype),
+                        cu_seqlens_q=cu_seqlens_q,
+                        max_seqlen_q=max_seqlen_q,
+                        causal=causal,
+                        window_size=window_size,
+                        s_aux=sinks,
+                        return_softmax_lse=forward_batch.mha_return_lse,
+                        is_bf16_output=(
+                            (_fa_out if _fa_out is not None else q).dtype != torch.float16
+                        ),
+                        out=_fa_out,
+                        **self._native_fp8_kv_args(
+                            layer, key_cache, value_cache, page_table, cache_seqlens
+                        ),
+                    )
+                else:
+                    result = flash_attn_with_kvcache(
+                        q=q_for_attn.contiguous().view(
+                            -1, layer.tp_q_head_num, layer.head_dim
+                        ),
+                        k_cache=key_cache,
+                        v_cache=value_cache,
+                        page_table=page_table,
+                        cache_seqlens=cache_seqlens,
+                        cu_seqlens_q=cu_seqlens_q,
+                        cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
+                        max_seqlen_q=max_seqlen_q,
+                        softmax_scale=layer.scaling,
+                        causal=False if use_cascade_attn else causal,
+                        window_size=window_size,
+                        softcap=layer.logit_cap,
+                        return_softmax_lse=(
+                            use_cascade_attn or forward_batch.mha_return_lse
+                        ),
+                        num_splits=self.num_splits,
+                        out=_fa_out,
+                        ver=self.fa_impl_ver,
+                        **({"layout": "bhsd"} if self._use_hcu_bhsd else {}),
+                        **kwargs,
+                    )
             if forward_batch.mha_return_lse:
                 output, lse, *rest = result
                 lse = torch.transpose(lse, 0, 1).contiguous()
@@ -2244,6 +2299,20 @@ class FlashAttentionBackend(AttentionBackend):
                         ),
                         return_softmax_lse=use_cascade_attn,
                         s_aux=kwargs.get('sinks', None)
+                    )
+                elif self._use_native_fp8_kvcache and not layer.logit_cap:
+                    result = native_flash_attn_with_kvcache(
+                        q=q_reshaped.unsqueeze(1).to(self.kv_cache_dtype),
+                        causal=causal,
+                        window_size=window_size,
+                        s_aux=sinks,
+                        is_bf16_output=(
+                            (_fa_out if _fa_out is not None else q).dtype != torch.float16
+                        ),
+                        out=_fa_out.unsqueeze(1) if _fa_out is not None else None,
+                        **self._native_fp8_kv_args(
+                            layer, key_cache, value_cache, page_table, cache_seqlens
+                        ),
                     )
                 else:
                     result = flash_attn_with_kvcache(

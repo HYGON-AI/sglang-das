@@ -4,6 +4,7 @@ Multi-modality utils
 
 import copy
 import hashlib
+import mmap
 import os
 import pickle
 import sys
@@ -44,6 +45,7 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 from sglang.srt.utils import flatten_nested_list, print_warning_once
+from sglang.srt.utils.common import is_gfx946
 from sglang.srt.utils.stale_shm_cleanup import make_shm_name
 from sglang.utils import logger
 
@@ -494,6 +496,15 @@ def embed_mm_inputs(
         range(len(embeddings)), modalities, embeddings, masks
     ):
         if embedding is None or mask is None:
+            continue
+        if use_deepstack.get(modality) and is_gfx946(input_embeds.device):
+            # Each true mask element selects a complete row in both tensors.
+            rows = mask.squeeze(-1).nonzero(as_tuple=True)[0]
+            nrows = rows.numel()
+            input_embeds.index_copy_(0, rows, embedding[:nrows].to(input_embeds))
+            input_deepstack_embeds.index_copy_(
+                0, rows, deepstack_embeddings[i][:nrows].to(input_deepstack_embeds)
+            )
             continue
         _scatter(input_embeds, mask, embedding)
         if use_deepstack.get(modality, None):
@@ -1302,6 +1313,7 @@ class ShmPointerMMData:
         self.shm_name = shm.name
         shm.close()
         self._shm_handle = None
+        self._private_view = False
 
     def __getstate__(self):
         return {
@@ -1317,14 +1329,20 @@ class ShmPointerMMData:
         self.dtype = state["dtype"]
         self.precomputed_hash = state.get("precomputed_hash")
         self._shm_handle = shared_memory.SharedMemory(name=self.shm_name)
-        # Zero-copy view into shared memory (no clone, no unlink)
-        self.tensor = torch.frombuffer(self._shm_handle.buf, dtype=self.dtype).reshape(
-            self.shape
+        self._private_view = (
+            sys.platform == "linux" and os.getenv("SGLANG_MM_SHM_COW") == "1"
         )
+        if self._private_view:
+            # frombuffer keeps this separate mapping alive until the last storage
+            # alias dies. Writes stay private to this receiver, as with clone().
+            buffer = mmap.mmap(self._shm_handle._fd, 0, access=mmap.ACCESS_COPY)
+        else:
+            buffer = self._shm_handle.buf
+        self.tensor = torch.frombuffer(buffer, dtype=self.dtype).reshape(self.shape)
 
     def materialize(self) -> torch.Tensor:
-        """Clone tensor from shm to owned memory, then release shm handle."""
-        tensor = self.tensor.clone()
+        """Return receiver-owned storage and release the named SHM handle."""
+        tensor = self.tensor if self._private_view else self.tensor.clone()
         if self._shm_handle is not None:
             self._shm_handle.close()
             try:

@@ -230,6 +230,7 @@ def _scaled_fp8_set_kv_buffer_kernel(
     FP8_MAX: tl.constexpr,
     K_SCALE_IS_DEVICE_TENSOR: tl.constexpr,
     V_SCALE_IS_DEVICE_TENSOR: tl.constexpr,
+    UNIT_SCALE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Scale, cast to FP8, and scatter K/V in one memory pass."""
@@ -249,7 +250,10 @@ def _scaled_fp8_set_kv_buffer_kernel(
         k_scale_value = tl.load(k_scale)
     else:
         k_scale_value = k_scale
-    k = tl.maximum(-FP8_MAX, tl.minimum(FP8_MAX, k / k_scale_value))
+    if UNIT_SCALE:
+        k = tl.where(k != k, k, tl.maximum(-FP8_MAX, tl.minimum(FP8_MAX, k)))
+    else:
+        k = tl.maximum(-FP8_MAX, tl.minimum(FP8_MAX, k / k_scale_value))
     tl.store(
         k_cache_ptr + loc * K_ROW_DIM + offs,
         k,
@@ -264,7 +268,10 @@ def _scaled_fp8_set_kv_buffer_kernel(
         v_scale_value = tl.load(v_scale)
     else:
         v_scale_value = v_scale
-    v = tl.maximum(-FP8_MAX, tl.minimum(FP8_MAX, v / v_scale_value))
+    if UNIT_SCALE:
+        v = tl.where(v != v, v, tl.maximum(-FP8_MAX, tl.minimum(FP8_MAX, v)))
+    else:
+        v = tl.maximum(-FP8_MAX, tl.minimum(FP8_MAX, v / v_scale_value))
     tl.store(
         v_cache_ptr + loc * V_ROW_DIM + offs,
         v,
@@ -283,6 +290,8 @@ def _scaled_fp8_set_kv_buffer(
     row_dim: int,
     v_row_dim: int,
     size_limit: int,
+    *,
+    unit_scale: bool = False,
 ) -> None:
     """Fused static-scale FP8 quantization and NHD paged-cache scatter.
 
@@ -318,6 +327,7 @@ def _scaled_fp8_set_kv_buffer(
         FP8_MAX=float(torch.finfo(k_cache.dtype).max),
         K_SCALE_IS_DEVICE_TENSOR=k_scale_is_device_tensor,
         V_SCALE_IS_DEVICE_TENSOR=v_scale_is_device_tensor,
+        UNIT_SCALE=unit_scale,
         BLOCK=block,
         num_warps=4,
     )
@@ -2124,6 +2134,7 @@ class MHATokenToKVPool(KVCache):
         self._finalize_allocation_log(size)
 
         # for store_cache JIT kernel
+        self.fuse_unit_scale_fp8_store = envs.SGLANG_FUSE_UNIT_SCALE_FP8_KV_STORE.get()
         self.row_dim = self.head_num * self.head_dim
         self.v_row_dim = self.head_num * self.v_head_dim
 
@@ -2652,12 +2663,26 @@ class MHATokenToKVPool(KVCache):
         # for float8.  The backing dtype is only a storage detail: view it as
         # the logical FP8 dtype before launching the saturated writer.
         fp8_store_compatible = self.store_dtype in (self.dtype, torch.uint8)
+        unit_scale = (
+            self.fuse_unit_scale_fp8_store
+            and self.dtype == torch.float8_e4m3fn
+            and k_scale is None
+            and v_scale is None
+            and cache_k.dtype == cache_v.dtype == torch.bfloat16
+            and cache_k.ndim == cache_v.ndim == 3
+            and cache_k.shape[1:].numel() == self.row_dim
+            and cache_v.shape[1:].numel() == self.v_row_dim
+            and cache_k.stride(-1) == cache_v.stride(-1) == 1
+            and cache_k.shape[0] == cache_v.shape[0] == loc.numel()
+            and loc.is_contiguous()
+        )
+        checkpoint_scales = (
+            self.dtype == fp8_dtype and k_scale is not None and v_scale is not None
+        )
         use_scaled_fp8_store = (
             cache_k.dtype != self.dtype
-            and self.dtype == fp8_dtype
             and fp8_store_compatible
-            and k_scale is not None
-            and v_scale is not None
+            and (checkpoint_scales or unit_scale)
             and dcp_kv_mask is None
             and not self.use_hnd
             # Fused writer is NHD token-major; HCU FA is paged
@@ -2676,11 +2701,12 @@ class MHATokenToKVPool(KVCache):
                 k_buffer,
                 v_buffer,
                 loc,
-                k_scale,
-                v_scale,
+                1.0 if unit_scale else k_scale,
+                1.0 if unit_scale else v_scale,
                 self.row_dim,
                 self.v_row_dim,
                 self.size + self.page_size,
+                unit_scale=unit_scale,
             )
             return
 
