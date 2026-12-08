@@ -993,6 +993,11 @@ impl AnthropicStreamConverter {
         self.ensure_message_start(&mut events);
         self.flush_raw_thinking_buffer(&mut events);
         self.close_block(&mut events);
+        let mut usage = json!({"output_tokens": self.output_tokens});
+        // Upstream may provide prompt usage only after the content has streamed.
+        if self.input_tokens > 0 {
+            usage["input_tokens"] = json!(self.input_tokens);
+        }
         events.push(format_sse(
             "message_delta",
             json!({
@@ -1001,7 +1006,7 @@ impl AnthropicStreamConverter {
                     "stop_reason": map_stop_reason(self.finish_reason.as_deref()),
                     "stop_sequence": Value::Null,
                 },
-                "usage": {"output_tokens": self.output_tokens},
+                "usage": usage,
             }),
         ));
         events.push(format_sse("message_stop", json!({"type": "message_stop"})));
@@ -1345,7 +1350,15 @@ mod tests {
         events.extend(
             converter.push_data(
                 &json!({
-                    "choices": [{"delta": {}, "finish_reason": "stop"}],
+                    "choices": [{"delta": {}, "finish_reason": "stop"}]
+                })
+                .to_string(),
+            ),
+        );
+        events.extend(
+            converter.push_data(
+                &json!({
+                    "choices": [],
                     "usage": {"prompt_tokens": 4, "completion_tokens": 1}
                 })
                 .to_string(),
@@ -1369,7 +1382,15 @@ mod tests {
         assert!(output.contains("\"type\":\"signature_delta\""));
         assert!(output.contains("\"index\":1"));
         assert!(output.contains("\"stop_reason\":\"end_turn\""));
-        assert!(output.contains("\"output_tokens\":1"));
+        let delta = events
+            .iter()
+            .find_map(|event| event.strip_prefix("event: message_delta\ndata: "))
+            .unwrap();
+        let delta: Value = serde_json::from_str(delta).unwrap();
+        assert_eq!(
+            delta["usage"],
+            json!({"input_tokens": 4, "output_tokens": 1})
+        );
     }
 
     #[test]
