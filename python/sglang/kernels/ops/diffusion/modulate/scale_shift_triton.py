@@ -8,7 +8,6 @@ from sglang.kernels.ops.diffusion.common.platform import (
     is_hip,
     lazy_fallback,
     select_impl,
-    use_blocking_scalar_copy,
 )
 
 
@@ -395,6 +394,21 @@ def fuse_scale_shift_kernel_blc_opt(
     tl.store(y_ptr + x_off, y, mask=mask)
 
 
+def _use_blocking_scalar_copy(device: torch.device) -> bool:
+    """Work around the async scalar readback stall on gfx92a with SP > 1."""
+    properties = torch.cuda.get_device_properties(device)
+    arch = getattr(properties, "gcnArchName", "").split(":", 1)[0]
+    if arch != "gfx92a":
+        return False
+
+    from sglang.multimodal_gen.runtime.distributed import (
+        get_sp_world_size,
+        model_parallel_is_initialized,
+    )
+
+    return model_parallel_is_initialized() and get_sp_world_size() > 1
+
+
 def fuse_scale_shift_kernel(
     x: torch.Tensor,
     scale: torch.Tensor,
@@ -497,8 +511,7 @@ def fuse_scale_shift_kernel(
             sh_sb = sh_sl = sh_sc = 0
 
         if scale_constant == 1 and need_scale_scalar and need_shift_scalar:
-            # Work around the HIP runtime wait seen with async readback on gfx92a SP.
-            blocking_copy = hip and use_blocking_scalar_copy(x.device)
+            blocking_copy = hip and _use_blocking_scalar_copy(x.device)
             if (not hip or blocking_copy) and not (
                 scale_blc.any().to("cpu", non_blocking=not blocking_copy)
                 or shift_blc.any().to("cpu", non_blocking=not blocking_copy)
