@@ -1624,6 +1624,35 @@ impl RouterTrait for PDRouter {
         self.execute_dual_dispatch(headers, body, context).await
     }
 
+    async fn route_anthropic_chat(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: &ChatCompletionRequest,
+        model_id: Option<&str>,
+    ) -> Response {
+        if !body.stream {
+            return self.route_chat(headers, body, model_id).await;
+        }
+
+        let request_text = if self.policies_need_request_text() {
+            Self::build_chat_request_text(body)
+        } else {
+            None
+        };
+        let batch_size = Self::get_chat_batch_size(body);
+        let context = PDRequestContext {
+            route: "/v1/chat/completions",
+            batch_size,
+            is_stream: true,
+            return_logprob: body.logprobs,
+            request_text,
+            model_id,
+            headers: headers.cloned(),
+        };
+        let req = super::ContinuousUsageChatRequest(body);
+        self.execute_dual_dispatch(headers, &req, context).await
+    }
+
     async fn route_completion(
         &self,
         headers: Option<&HeaderMap>,
