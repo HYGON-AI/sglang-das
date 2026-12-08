@@ -410,6 +410,7 @@ def fuse_scale_shift_kernel(
     if x.numel() == 0:
         return output
 
+    hip = is_hip()
     if scale.dim() == 4:
         # scale/shift: [B, F, 1, C]
         rows = B * L
@@ -427,7 +428,7 @@ def fuse_scale_shift_kernel(
 
         # Compact scale [B, F, 1, C] -> [B*F, C] (per-frame)
         scale_reshaped = scale.squeeze(2).reshape(-1, C).contiguous()
-        if shift.dim() == 4 and is_hip():
+        if shift.dim() == 4 and hip:
             # ROCm has no fused CUTLASS scale-shift kernel, so this native path
             # handles the causal Wan / LingBot output AdaLN, which passes a
             # per-frame shift [B, F, 1, C]. Broadcast it across each frame's
@@ -454,6 +455,7 @@ def fuse_scale_shift_kernel(
             L,
             num_frames,
             frame_seqlen,
+            enable_fp_fusion=not hip,
         )
     else:
         # 2D: [B, C] or [1, C]  -> treat as [B, 1, C] and broadcast over L
@@ -493,8 +495,8 @@ def fuse_scale_shift_kernel(
         else:
             sh_sb = sh_sl = sh_sc = 0
 
-        # If both scalars and both zero, copy fast-path
-        if need_scale_scalar and need_shift_scalar:
+        # HIP keeps scalar arithmetic on device to preserve eager signed zeros.
+        if not hip and scale_constant == 1 and need_scale_scalar and need_shift_scalar:
             if not (
                 scale_blc.any().to("cpu", non_blocking=True)
                 or shift_blc.any().to("cpu", non_blocking=True)
@@ -527,6 +529,7 @@ def fuse_scale_shift_kernel(
             BLOCK_C=block_c,
             num_warps=4,
             num_stages=2,
+            enable_fp_fusion=not hip,
         )
     return output
 

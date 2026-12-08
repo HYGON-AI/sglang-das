@@ -2,7 +2,11 @@ import torch
 import triton  # type: ignore
 import triton.language as tl  # type: ignore
 
-from sglang.kernels.ops.diffusion.common.platform import lazy_fallback, select_impl
+from sglang.kernels.ops.diffusion.common.platform import (
+    is_hip,
+    lazy_fallback,
+    select_impl,
+)
 
 
 @triton.autotune(
@@ -30,6 +34,7 @@ def _rotary_embedding_kernel(
     stride_x_head,
     stride_cos_row,
     stride_sin_row,
+    USE_FMA: tl.constexpr,
     BLOCK_HEADS: tl.constexpr,
     BLOCK_HS_HALF: tl.constexpr,
 ):
@@ -66,8 +71,13 @@ def _rotary_embedding_kernel(
         x2_fp32 = x2_vals.to(tl.float32)
         cos_fp32 = cos_vals.to(tl.float32)[None, :]
         sin_fp32 = sin_vals.to(tl.float32)[None, :]
-        o1_vals = tl.fma(-x2_fp32, sin_fp32, x1_fp32 * cos_fp32)
-        o2_vals = tl.fma(x1_fp32, sin_fp32, x2_fp32 * cos_fp32)
+        if USE_FMA:
+            o1_vals = tl.fma(-x2_fp32, sin_fp32, x1_fp32 * cos_fp32)
+            o2_vals = tl.fma(x1_fp32, sin_fp32, x2_fp32 * cos_fp32)
+        else:
+            # Match the separate FP32 rounding steps in PyTorch eager.
+            o1_vals = x1_fp32 * cos_fp32 - x2_fp32 * sin_fp32
+            o2_vals = x2_fp32 * cos_fp32 + x1_fp32 * sin_fp32
 
         tl.store(
             output_row_ptrs + offsets_x1[None, :],
@@ -104,6 +114,7 @@ def apply_rotary_embedding(
         cos = cos.contiguous()
         sin = sin.contiguous()
 
+    use_fma = not is_hip()
     _rotary_embedding_kernel[
         lambda META: (bsz * num_tokens, triton.cdiv(num_heads, META["BLOCK_HEADS"]))
     ](
@@ -120,6 +131,8 @@ def apply_rotary_embedding(
         x_reshaped.stride(1),
         cos.stride(0),
         sin.stride(0),
+        USE_FMA=use_fma,
+        enable_fp_fusion=use_fma,
     )
 
     return output
