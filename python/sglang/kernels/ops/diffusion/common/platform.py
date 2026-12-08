@@ -66,6 +66,23 @@ def is_hip() -> bool:
     return current_platform.is_hip()
 
 
+def use_blocking_scalar_copy(device) -> bool:
+    """Temporarily use blocking scalar readback on gfx92a with sequence parallelism."""
+    import torch
+
+    properties = torch.cuda.get_device_properties(device)
+    arch = getattr(properties, "gcnArchName", "").split(":", 1)[0]
+    if arch != "gfx92a":
+        return False
+
+    from sglang.multimodal_gen.runtime.distributed import (
+        get_sp_world_size,
+        model_parallel_is_initialized,
+    )
+
+    return model_parallel_is_initialized() and get_sp_world_size() > 1
+
+
 def has_triton() -> bool:
     """True when the live device runs the Triton implementations."""
     return platform_key() in _CUDA_LIKE

@@ -8,6 +8,7 @@ from sglang.kernels.ops.diffusion.common.platform import (
     is_hip,
     lazy_fallback,
     select_impl,
+    use_blocking_scalar_copy,
 )
 
 
@@ -495,12 +496,17 @@ def fuse_scale_shift_kernel(
         else:
             sh_sb = sh_sl = sh_sc = 0
 
-        # HIP keeps scalar arithmetic on device to preserve eager signed zeros.
-        if not hip and scale_constant == 1 and need_scale_scalar and need_shift_scalar:
-            if not (
-                scale_blc.any().to("cpu", non_blocking=True)
-                or shift_blc.any().to("cpu", non_blocking=True)
+        if scale_constant == 1 and need_scale_scalar and need_shift_scalar:
+            # Work around the HIP runtime wait seen with async readback on gfx92a SP.
+            blocking_copy = hip and use_blocking_scalar_copy(x.device)
+            if (not hip or blocking_copy) and not (
+                scale_blc.any().to("cpu", non_blocking=not blocking_copy)
+                or shift_blc.any().to("cpu", non_blocking=not blocking_copy)
             ):
+                if blocking_copy:
+                    # Keep the HIP arithmetic's signed-zero behavior.
+                    with torch.no_grad():
+                        return torch.add(x, shift_blc, out=output)
                 output.copy_(x)
                 return output
 
