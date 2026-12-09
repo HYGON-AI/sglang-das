@@ -19,6 +19,10 @@ from sglang.multimodal_gen.runtime.layers.attention.selector import (
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentLoader,
 )
+from sglang.multimodal_gen.runtime.loader.flux2_weights import (
+    flux2_fp8_weights_iterator,
+    inspect_flux2_fp8_checkpoint,
+)
 from sglang.multimodal_gen.runtime.loader.fsdp_load import maybe_load_fsdp_model
 from sglang.multimodal_gen.runtime.loader.gguf_weights import gguf_weights_iterator
 from sglang.multimodal_gen.runtime.loader.minimax_h3_weights import (
@@ -237,6 +241,10 @@ class TransformerLoader(ComponentLoader):
             )
 
         checkpoint_quant_config = None
+        if model_cls.__name__ == "Flux2Transformer2DModel":
+            checkpoint_quant_config = inspect_flux2_fp8_checkpoint(
+                safetensors_list, model_cls.param_names_mapping
+            )
         if is_minimax_h3:
             selected_variant = str(component_server_args.model_variant or "fl2va")
             if gguf_file is not None:
@@ -456,6 +464,21 @@ class TransformerLoader(ComponentLoader):
 
         # Model construction resolves attention implementations, so apply the
         # quantization-specific default around FSDP initialization and loading.
+        checkpoint_iterator = None
+        if quant_spec.gguf_file is not None:
+            checkpoint_iterator = gguf_weights_iterator(
+                quant_spec.gguf_file,
+                quant_spec.quant_config.tensor_meta,
+                key_filter=checkpoint_key_filter,
+            )
+        elif (
+            model_cls.__name__ == "Flux2Transformer2DModel"
+            and checkpoint_quant_config is not None
+        ):
+            checkpoint_iterator = flux2_fp8_weights_iterator(
+                safetensors_list, model_cls.param_names_mapping
+            )
+            logger.info("Converting packed FLUX.2 FP8 weights while loading")
         with attn_backend_context:
             model = maybe_load_fsdp_model(
                 model_cls=model_cls,
@@ -476,15 +499,7 @@ class TransformerLoader(ComponentLoader):
                     component_server_args
                 ),
                 checkpoint_key_filter=checkpoint_key_filter,
-                weights_iterator=(
-                    gguf_weights_iterator(
-                        quant_spec.gguf_file,
-                        quant_spec.quant_config.tensor_meta,
-                        key_filter=checkpoint_key_filter,
-                    )
-                    if quant_spec.gguf_file is not None
-                    else None
-                ),
+                weights_iterator=checkpoint_iterator,
             )
 
         # post-hooks (e.g., patch scales (nunchaku))

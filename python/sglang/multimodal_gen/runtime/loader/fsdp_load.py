@@ -346,6 +346,7 @@ def maybe_load_fsdp_model(
         current_platform.is_mps()
         and weight_load_plan.mps_layerwise_cpu_staging
         and weight_load_plan.checkpoint_load_device.type == "cpu"
+        and weights_iterator is None
     )
     if keep_checkpoint_mapping:
         # layerwise offload replaces block parameters with placeholders after
@@ -399,11 +400,13 @@ def maybe_load_fsdp_model(
     is_bnb_quantized = _is_bitsandbytes_quant_config(init_params.get("quant_config"))
     if streaming_state_dict_load:
         logger.info("Loading model weights with streaming state-dict load")
-        weight_iterator = safetensors_weights_iterator(
-            weight_dir_list,
-            use_runai_model_streamer=False,
-            key_filter=checkpoint_key_filter,
-        )
+        weight_iterator = weights_iterator
+        if weight_iterator is None:
+            weight_iterator = safetensors_weights_iterator(
+                weight_dir_list,
+                use_runai_model_streamer=False,
+                key_filter=checkpoint_key_filter,
+            )
         if preprocess_loaded_state_dict is not None:
             weight_iterator = preprocess_loaded_state_dict(weight_iterator)
         load_model_from_streaming_state_dict(
@@ -420,6 +423,7 @@ def maybe_load_fsdp_model(
             not weight_load_plan.load_full_state_dict_on_device
             and use_fsdp
             and weight_dir_list
+            and weights_iterator is None
             and preprocess_loaded_state_dict is None
             and checkpoint_key_filter is None
             and not is_bnb_quantized
@@ -435,6 +439,7 @@ def maybe_load_fsdp_model(
             not weight_load_plan.load_full_state_dict_on_device
             and not use_fsdp
             and weight_dir_list
+            and weights_iterator is None
             and preprocess_loaded_state_dict is None
             and checkpoint_key_filter is None
             and not is_bnb_quantized
@@ -448,7 +453,9 @@ def maybe_load_fsdp_model(
             )
 
         if preconverted_state_dict is None:
-            if weight_load_plan.load_full_state_dict_on_device:
+            if weights_iterator is not None:
+                weight_iterator = weights_iterator
+            elif weight_load_plan.load_full_state_dict_on_device:
                 weight_iterator = safetensors_weights_iterator(
                     weight_dir_list,
                     key_filter=checkpoint_key_filter,
