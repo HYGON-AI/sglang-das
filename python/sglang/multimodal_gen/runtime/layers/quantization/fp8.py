@@ -24,6 +24,7 @@ from torch.nn.parameter import Parameter
 from sglang.kernels.ops.quantization.fp8_kernel import (
     is_fp8_fnuz,
     per_token_group_quant_fp8,
+    static_quant_fp8,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_tensor_model_parallel_world_size,
@@ -450,6 +451,59 @@ class Fp8LinearMethod(LinearMethodBase):
                 input_scale=None,
                 bias=bias,
             )
+
+        if (
+            _is_hip
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and layer.weight.dtype == torch.float8_e4m3fn
+            and layer.input_scale is not None
+            and layer.input_scale.numel() == 1
+            and layer.weight_scale.numel() == 1
+        ):
+            from sglang.multimodal_gen.configs.pipeline_configs.flux import (
+                Flux2KleinPipelineConfig,
+            )
+            from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+
+            try:
+                server_args = get_global_server_args()
+            except ValueError:
+                server_args = None
+            if (
+                server_args is not None
+                and type(server_args.pipeline_config) is Flux2KleinPipelineConfig
+                and server_args.pipeline_config.dit_config.arch_config.hidden_size
+                == 4096
+                and server_args.num_gpus == 1
+                and not server_args.enable_torch_compile
+                and not server_args.enable_breakable_cuda_graph
+                and torch.cuda.get_device_properties(x.device).gcnArchName.split(":")[0]
+                == "gfx92a"
+            ):
+                from lightop.gemm_ops import hipblaslt_w8a8_channelwise_gemm
+
+                qinput, x_scale = static_quant_fp8(
+                    x.view(-1, x.shape[-1]), layer.input_scale
+                )
+                m, k = qinput.shape
+                n = layer.weight.shape[1]
+                _, output = hipblaslt_w8a8_channelwise_gemm(
+                    qinput,
+                    layer.weight.t().contiguous(),
+                    x_scale.reshape(1).expand(m, 1).contiguous(),
+                    layer.weight_scale.reshape(1).expand(n, 1).contiguous(),
+                    m,
+                    n,
+                    k,
+                    "NT",
+                    x.dtype,
+                    None,
+                )
+                output = output.view(*x.shape[:-1], n)
+                if bias is not None:
+                    output += bias
+                return output
 
         return apply_fp8_linear(
             input=x,
