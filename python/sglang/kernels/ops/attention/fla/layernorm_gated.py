@@ -343,6 +343,28 @@ def rms_norm_gated(
     activation: str = "swish",
 ):
     """If z is not None, we do norm(x) * silu(z) if norm_before_gate, else norm(x * silu(z))"""
+    from sglang.srt.utils import get_bool_env_var
+
+    if get_bool_env_var("SGLANG_USE_BOLTOPS_GDN"):
+        if (bias is None and z is not None
+            and norm_before_gate
+            and is_rms_norm
+            and activation in ("swish", "silu")
+            and (group_size is None or group_size == x.shape[-1])
+        ):
+            from boltops.fla.gdn import rms_norm_gated as _boltops_rms_norm_gated
+
+            return _boltops_rms_norm_gated(
+                x=x,
+                weight=weight,
+                bias=bias,
+                z=z,
+                eps=eps,
+                group_size=group_size,
+                norm_before_gate=norm_before_gate,
+                is_rms_norm=is_rms_norm,
+                activation=activation,
+            )
 
     x_shape_og = x.shape
     # reshape input data into 2D tensor
