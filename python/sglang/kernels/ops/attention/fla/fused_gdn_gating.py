@@ -49,6 +49,19 @@ def fused_gdn_gating(
     beta: float = 1.0,
     threshold: float = 20.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    
+    from sglang.srt.utils import get_bool_env_var
+
+    if get_bool_env_var("SGLANG_USE_BOLTOPS_GDN"):
+        from boltops.fla.gdn import fused_gdn_gating as _boltops_fused_gdn_gating
+        return _boltops_fused_gdn_gating(
+            A_log=A_log,
+            a=a,
+            b=b,
+            dt_bias=dt_bias,
+            beta=beta,
+            threshold=threshold,
+        )
     batch, num_heads = a.shape
     seq_len = 1
     stride_a = a.stride(0)

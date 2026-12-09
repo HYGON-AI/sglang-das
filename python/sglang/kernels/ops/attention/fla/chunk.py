@@ -47,6 +47,33 @@ def chunk_gated_delta_rule_fwd(
     cu_seqlens: Optional[torch.LongTensor] = None,
     chunk_indices: torch.LongTensor | None = None,
 ):
+    from sglang.srt.utils import get_bool_env_var
+
+    if get_bool_env_var("SGLANG_USE_BOLTOPS_GDN"):
+        from boltops.fla.gdn import (
+            chunk_gated_delta_rule_fwd as _boltops_chunk_gated_delta_rule_fwd,
+        )
+        g, o, A, w, h, v_new = _boltops_chunk_gated_delta_rule_fwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_size=CHUNK_SIZE,
+            output_final_state=True,
+            inplace_final_state=True,
+            transpose_state_layout=True,
+            null_state_index=-1,
+        )
+        if SUPPRESS_LEVEL < 3:
+            return g, o, A, None, h, None
+        return g, o, A, w, h, v_new
+
     g = chunk_local_cumsum(
         g, chunk_size=CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
     )

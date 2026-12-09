@@ -280,6 +280,21 @@ def fused_qkvzba_split_reshape_cat_contiguous(
         b: [num_v_heads]
         a: [num_v_heads]
     """
+    from sglang.srt.utils import get_bool_env_var
+
+    if get_bool_env_var("SGLANG_USE_BOLTOPS_GDN"):
+        from boltops.fla.gdn import (
+            fused_qkvzba_split_reshape_cat_contiguous as _boltops_qkvzba_split,
+        )
+
+        return _boltops_qkvzba_split(
+            mixed_qkvz,
+            mixed_ba,
+            num_heads_qk,
+            num_heads_v,
+            head_qk,
+            head_v,
+        )
     batch, seq_len = mixed_qkvz.shape[0], 1
     qkv_dim_t = num_heads_qk * head_qk * 2 + num_heads_v * head_v
     mixed_qkv = torch.empty(
