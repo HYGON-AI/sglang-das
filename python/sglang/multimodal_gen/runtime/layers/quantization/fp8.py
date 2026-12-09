@@ -475,7 +475,6 @@ class Fp8LinearMethod(LinearMethodBase):
                 and type(server_args.pipeline_config) is Flux2KleinPipelineConfig
                 and server_args.pipeline_config.dit_config.arch_config.hidden_size
                 == 4096
-                and server_args.num_gpus == 1
                 and not server_args.enable_torch_compile
                 and not server_args.enable_breakable_cuda_graph
                 and torch.cuda.get_device_properties(x.device).gcnArchName.split(":")[0]

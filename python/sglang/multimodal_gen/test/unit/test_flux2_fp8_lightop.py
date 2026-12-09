@@ -57,8 +57,10 @@ def setup_linear(monkeypatch):
     return method, layer, x, args, quant, lightop, original
 
 
-def test_flux2_static_quant_and_separate_bias_are_preserved(setup_linear):
-    method, layer, x, _, quant, lightop, original = setup_linear
+@pytest.mark.parametrize("num_gpus", [1, 2, 4, 8])
+def test_flux2_static_quant_and_separate_bias_are_preserved(setup_linear, num_gpus):
+    method, layer, x, args, quant, lightop, original = setup_linear
+    args.num_gpus = num_gpus
     bias = torch.full((3,), 0.5, dtype=x.dtype)
     output = method.apply(layer, x, bias)
 
@@ -92,7 +94,6 @@ def test_flux2_static_quant_and_separate_bias_are_preserved(setup_linear):
         "klein_base",
         "klein_4b",
         "other_gpu",
-        "multiple_gpus",
         "compile",
         "cuda_graph",
         "dynamic_quant",
@@ -121,8 +122,6 @@ def test_other_models_and_configurations_keep_original_path(
             "get_device_properties",
             lambda device: SimpleNamespace(gcnArchName="gfx938"),
         )
-    elif case == "multiple_gpus":
-        args.num_gpus = 2
     elif case == "compile":
         args.enable_torch_compile = True
     elif case == "cuda_graph":
