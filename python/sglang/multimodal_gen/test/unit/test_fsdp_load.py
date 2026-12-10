@@ -163,6 +163,67 @@ class TestFSDPEntrypointRegistration(unittest.TestCase):
 
 
 class TestOrdinaryWeightLoading(unittest.TestCase):
+    def test_supplied_iterator_is_used_with_and_without_fsdp(self):
+        for use_fsdp in (False, True):
+            for streaming in (False, True):
+                with self.subTest(fsdp=use_fsdp, streaming=streaming):
+                    weight = torch.tensor([3.0])
+                    consumed = []
+
+                    def capture_weights(model, iterator, *args, **kwargs):
+                        consumed.extend(iterator)
+
+                    with (
+                        patch.object(
+                            fsdp_load.current_platform, "is_mps", return_value=False
+                        ),
+                        patch.object(
+                            fsdp_load, "init_device_mesh", return_value=object()
+                        ),
+                        patch.object(fsdp_load, "shard_model"),
+                        patch.object(
+                            fsdp_load,
+                            "safetensors_weights_iterator",
+                            side_effect=AssertionError("unexpected disk read"),
+                        ),
+                        patch.object(
+                            rank_local_checkpoint,
+                            "try_load_rank_local_tp_state_dict",
+                            side_effect=AssertionError("unexpected TP checkpoint"),
+                        ),
+                        patch.object(
+                            rank_local_checkpoint,
+                            "try_load_rank_local_fsdp_state_dict",
+                            side_effect=AssertionError("unexpected FSDP checkpoint"),
+                        ),
+                        patch.object(
+                            fsdp_load,
+                            "load_model_from_full_model_state_dict",
+                            side_effect=capture_weights,
+                        ),
+                        patch.object(
+                            fsdp_load,
+                            "load_model_from_streaming_state_dict",
+                            side_effect=capture_weights,
+                        ),
+                    ):
+                        fsdp_load.maybe_load_fsdp_model(
+                            model_cls=_UniformDtypeModel,
+                            init_params={},
+                            weight_dir_list=["unused.safetensors"],
+                            device=torch.device("cpu"),
+                            hsdp_replicate_dim=1,
+                            hsdp_shard_dim=1,
+                            param_dtype=torch.bfloat16,
+                            reduce_dtype=torch.float32,
+                            fsdp_inference=use_fsdp,
+                            streaming_state_dict_load=streaming,
+                            weights_iterator=iter((("weight", weight),)),
+                        )
+                    self.assertEqual(len(consumed), 1)
+                    self.assertEqual(consumed[0][0], "weight")
+                    self.assertIs(consumed[0][1], weight)
+
     def test_direct_device_loading_skips_rank_local_cpu_checkpoint(self):
         load_plan = WeightLoadPlan(
             checkpoint_load_device=torch.device("cuda:0"),

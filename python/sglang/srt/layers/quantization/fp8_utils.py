@@ -250,16 +250,13 @@ if _is_cuda:
         return mat_a.new_empty((M, N), dtype=out_dtype)
 
 
-if _is_hcu:
-    import deepgemm
+if _is_hcu or _use_lightop_channel_fp8:
+    from lightop.gemm_ops import hipblaslt_w8a8_channelwise_gemm
 
 use_triton_w8a8_fp8_kernel = get_bool_env_var("USE_TRITON_W8A8_FP8_KERNEL")
 
 if _use_lightop_channel_fp8:
-    from lightop.gemm_ops import (
-        hipblaslt_w8a8_channelwise_gemm,
-        hipblaslt_w8a8_channelwise_gemm_kme,
-    )
+    from lightop.gemm_ops import hipblaslt_w8a8_channelwise_gemm_kme
     from lightop.quant.fp8 import per_token_quant_fp8 as lightop_per_token_quant_fp8
 
 # Input scaling factors are no longer optional in _scaled_mm starting
@@ -1947,11 +1944,22 @@ def apply_fp8_linear(
     output_padding = 17 if pad_output else None
 
     if _is_hcu and isinstance(input, tuple):
-        # HCU: the caller already produced an (fp8 activation, scale) pair, so
-        # skip quantization entirely and run the DeepGEMM FP8 GEMM directly.
         output_shape = [*input[0].shape[:-1], weight.shape[1]]
-        output = torch.empty(output_shape, device=input[0].device, dtype=torch.bfloat16)
-        deepgemm.fp8_gemm((input[0], input[1]), (weight, weight_scale), output)
+        qinput = input[0].reshape(-1, input[0].shape[-1]).contiguous()
+        m, k = qinput.shape
+        n = weight.shape[1]
+        _, output = hipblaslt_w8a8_channelwise_gemm(
+            qinput,
+            weight.t().contiguous(),
+            input[1].reshape(-1, 1).expand(m, 1).contiguous(),
+            weight_scale.reshape(-1, 1).expand(n, 1).contiguous(),
+            m,
+            n,
+            k,
+            "NT",
+            torch.bfloat16,
+            None,
+        )
         if bias is not None:
             output += bias
 
@@ -2067,8 +2075,21 @@ def apply_fp8_linear(
                     )
 
     if _is_hcu:
-        output = torch.empty(output_shape, device=input.device, dtype=output_dtype)
-        deepgemm.fp8_gemm((qinput, x_scale), (weight, weight_scale), output)
+        m, k = qinput.shape
+        n = weight.shape[1]
+        _, output = hipblaslt_w8a8_channelwise_gemm(
+            qinput.contiguous(),
+            weight.t().contiguous(),
+            x_scale.reshape(-1, 1).expand(m, 1).contiguous(),
+            weight_scale.reshape(-1, 1).expand(n, 1).contiguous(),
+            m,
+            n,
+            k,
+            "NT",
+            output_dtype,
+            None,
+        )
+        output = output.reshape(m, n)[: input_2d.shape[0]]
         if bias is not None:
             output += bias
 
