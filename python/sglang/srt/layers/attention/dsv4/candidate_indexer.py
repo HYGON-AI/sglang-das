@@ -282,8 +282,20 @@ def _select_candidate_blocks_lightop(
     topk_blocks: int,
     *,
     return_block_ids: bool = False,
+    return_mask: bool = True,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Select blocks and expand the mask in one LightOp kernel, without fallback."""
+    """Select blocks and expand the mask in one LightOp kernel, without fallback.
+
+    With return_mask=False the ids-only LightOp entry point is used when the
+    installed build provides it, so the bool [B,W] mask is never allocated;
+    otherwise the mask is produced and dropped as before."""
+    if not return_mask:
+        if lightop_indexer.lightop_candidate_mask_free_available():
+            return lightop_indexer.candidate_block_ids(logits, compress_lens, topk_blocks)
+        _, block_ids = lightop_indexer.candidate_block_mask(
+            logits, compress_lens, topk_blocks
+        )
+        return block_ids
     mask, block_ids = lightop_indexer.candidate_block_mask(
         logits, compress_lens, topk_blocks
     )
@@ -296,6 +308,7 @@ def _select_candidate_blocks_fused(
     topk_blocks: int,
     *,
     return_block_ids: bool = False,
+    return_mask: bool = True,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Fast path for block_size==8: replaces the block-level ``torch.topk`` (which
     lowers to the multi-kernel mbtopk radix reduction) with a fused top-k, then
@@ -322,6 +335,8 @@ def _select_candidate_blocks_fused(
     keys.scatter_(1, last_block.unsqueeze(1), torch.inf)
 
     block_ids = _topk_block_ids(keys, nblocks, topk_blocks)  # [bs, K] int32
+    if not return_mask:
+        return block_ids
 
     # Expand block ids back to a position-level bool mask [bs, width].
     k = block_ids.shape[1]
@@ -375,11 +390,19 @@ def select_candidate_blocks(
     block_size: int,
     *,
     return_block_ids: bool = False,
+    return_mask: bool = True,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Level one of the two-level top-k: a bool mask over positions keeping the
     topk_blocks best-scoring blocks per query. Unreachable positions are already -inf
     in logits, so an all -inf block means not reachable yet; the block holding the
-    query's newest position is always kept."""
+    query's newest position is always kept.
+
+    return_mask=False skips the position-level mask entirely and returns the
+    block ids alone, which needs return_block_ids=True. The mask is the dense
+    expansion of the same block ids, so callers that only consume the ids save
+    its rows*width bytes."""
+    if not return_mask and not return_block_ids:
+        raise ValueError("return_mask=False requires return_block_ids=True")
     # Fast path: block_size==8 replaces the block-level torch.topk (mbtopk) with
     # a fused top-k -- lightop's prebuilt Top2048 on HIP/DCU, the JIT v2 kernel
     # on NVIDIA -- to avoid the multi-kernel reduction over the position dim.
@@ -391,10 +414,18 @@ def select_candidate_blocks(
     ):
         if _IS_HCU and envs.SGLANG_USE_LIGHTOP_DSV41_CANDIDATE_BLOCKS.get():
             return _select_candidate_blocks_lightop(
-                logits, compress_lens, topk_blocks, return_block_ids=return_block_ids
+                logits,
+                compress_lens,
+                topk_blocks,
+                return_block_ids=return_block_ids,
+                return_mask=return_mask,
             )
         return _select_candidate_blocks_fused(
-            logits, compress_lens, topk_blocks, return_block_ids=return_block_ids
+            logits,
+            compress_lens,
+            topk_blocks,
+            return_block_ids=return_block_ids,
+            return_mask=return_mask,
         )
 
     width = logits.size(-1)
@@ -408,6 +439,9 @@ def select_candidate_blocks(
     )
 
     top = scores.topk(min(topk_blocks, num_blocks), dim=-1)
+    if not return_mask:
+        # Ids only: skip the keep/repeat_interleave expansion entirely.
+        return top.indices.masked_fill(top.values <= -torch.inf, -1).to(torch.int32)
     keep = torch.zeros_like(scores, dtype=torch.bool).scatter_(
         -1, top.indices, top.values > -torch.inf
     )

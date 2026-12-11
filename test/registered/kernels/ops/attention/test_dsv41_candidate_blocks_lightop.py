@@ -98,6 +98,124 @@ class TestDsv41CandidateBlocksLightop(CustomTestCase):
                 torch.testing.assert_close(mask.cpu(), expected_mask, rtol=0, atol=0)
                 torch.testing.assert_close(ids.cpu(), expected_ids, rtol=0, atol=0)
 
+    def test_mask_free_returns_ids_alone(self):
+        """return_mask=False yields the same ids as a single tensor, never a tuple."""
+        for width, topk, lengths, ties in (
+            (1024, 2048, [0, 1, 9, 1024], False),
+            (1031, 64, [0, 9, 999, 1031], False),
+            (20000, 2048, [9, 19997, 20000], False),
+            (20000, 64, [1000, 20000], True),
+        ):
+            with self.subTest(width=width, topk=topk, ties=ties):
+                logits, lengths = make_case(width, lengths, ties)
+                _, expected_ids = reference(logits, lengths, topk)
+                with patch.dict(os.environ, {FLAG: "1"}):
+                    _, ids = candidate_indexer.select_candidate_blocks(
+                        logits, lengths[:, None], topk, 8, return_block_ids=True
+                    )
+                    ids_only = candidate_indexer.select_candidate_blocks(
+                        logits,
+                        lengths[:, None],
+                        topk,
+                        8,
+                        return_block_ids=True,
+                        return_mask=False,
+                    )
+                self.assertIsInstance(ids_only, torch.Tensor)
+                torch.testing.assert_close(ids_only.cpu(), expected_ids, rtol=0, atol=0)
+                torch.testing.assert_close(ids_only.cpu(), ids.cpu(), rtol=0, atol=0)
+
+    def test_mask_free_falls_back_to_ids_without_mask_free_build(self):
+        """An older LightOp still returns ids alone, not a (mask, ids) tuple."""
+        logits, lengths = make_case(20000, [0, 9, 20000])
+        with (
+            patch.dict(os.environ, {FLAG: "1"}),
+            patch.object(
+                lightop_indexer,
+                "lightop_candidate_mask_free_available",
+                return_value=False,
+            ),
+        ):
+            ids_only = candidate_indexer.select_candidate_blocks(
+                logits,
+                lengths[:, None],
+                2048,
+                8,
+                return_block_ids=True,
+                return_mask=False,
+            )
+        self.assertIsInstance(ids_only, torch.Tensor)
+        torch.testing.assert_close(
+            ids_only.cpu(), reference(logits, lengths, 2048)[1], rtol=0, atol=0
+        )
+
+    def test_mask_free_never_builds_the_mask(self):
+        """A mask-free build must not call the mask-returning entry point at all."""
+        if not lightop_indexer.lightop_candidate_mask_free_available():
+            self.skipTest("installed LightOp predates the mask-free selector")
+        logits, lengths = make_case(20000, [0, 9, 20000])
+        with (
+            patch.dict(os.environ, {FLAG: "1"}),
+            patch.object(
+                lightop_indexer,
+                "candidate_block_mask",
+                side_effect=AssertionError("mask-free must not allocate the mask"),
+            ),
+            patch.object(
+                candidate_indexer,
+                "_expand_blocks_kernel",
+                side_effect=AssertionError("mask-free must not expand"),
+            ),
+        ):
+            ids_only = candidate_indexer.select_candidate_blocks(
+                logits,
+                lengths[:, None],
+                2048,
+                8,
+                return_block_ids=True,
+                return_mask=False,
+            )
+        self.assertIsInstance(ids_only, torch.Tensor)
+        torch.testing.assert_close(
+            ids_only.cpu(), reference(logits, lengths, 2048)[1], rtol=0, atol=0
+        )
+
+    def test_mask_free_fused_path_returns_ids_alone(self):
+        """The fused (non-LightOp) path skips the expansion for return_mask=False."""
+        logits, lengths = make_case(20000, [0, 9, 19997, 20000])
+        with (
+            patch.dict(os.environ, {FLAG: "0"}),
+            patch.object(
+                candidate_indexer,
+                "_select_candidate_blocks_lightop",
+                side_effect=AssertionError("fused path must not call LightOp"),
+            ),
+            patch.object(
+                candidate_indexer,
+                "_expand_blocks_kernel",
+                side_effect=AssertionError("ids only must not expand the mask"),
+            ),
+        ):
+            ids_only = candidate_indexer.select_candidate_blocks(
+                logits,
+                lengths[:, None],
+                2048,
+                8,
+                return_block_ids=True,
+                return_mask=False,
+            )
+        self.assertIsInstance(ids_only, torch.Tensor)
+        torch.testing.assert_close(
+            ids_only.cpu(), reference(logits, lengths, 2048)[1], rtol=0, atol=0
+        )
+
+    def test_mask_free_requires_block_ids(self):
+        logits, lengths = make_case(1024, [0, 9, 1024])
+        with self.assertRaises(ValueError):
+            candidate_indexer.select_candidate_blocks(
+                logits, lengths[:, None], 2048, 8, return_mask=False
+            )
+
     def test_missing_package_wrapper_or_native_raises(self):
         logits, lengths = make_case(20000, [0, 9, 20000])
         symbol = SimpleNamespace(dsv41_select_candidate_blocks=object())
