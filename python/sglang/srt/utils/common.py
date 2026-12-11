@@ -1755,6 +1755,11 @@ _DEFAULT_MEDIA_URL_MAX_FILE_SIZE_MB = 64
 _MAX_MEDIA_URL_REDIRECTS = 5
 _MEDIA_URL_REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 _allowed_media_domains: frozenset[str] = frozenset()
+# Client media may name local files (a bare path or a ``file://`` URL). Serving
+# such a path hands the caller an arbitrary file read on the server, so the
+# policy is published process-wide next to the remote-URL policy and can be
+# turned off with ``--no-allow-local-media-files``.
+_allow_local_media_files: bool = True
 _media_url_max_file_size_bytes = _DEFAULT_MEDIA_URL_MAX_FILE_SIZE_MB * 1024 * 1024
 
 
@@ -1793,6 +1798,7 @@ def _normalize_media_domain(domain: str) -> str:
 def configure_media_url_security(
     allowed_media_domains: Optional[Sequence[str]] = None,
     max_file_size_mb: int = _DEFAULT_MEDIA_URL_MAX_FILE_SIZE_MB,
+    allow_local_media_files: bool = True,
 ) -> list[str]:
     """Configure process-wide safeguards for client-supplied media URLs.
 
@@ -1807,8 +1813,10 @@ def configure_media_url_security(
     normalized_domains = sorted(
         {_normalize_media_domain(domain) for domain in allowed_media_domains or []}
     )
-    global _allowed_media_domains, _media_url_max_file_size_bytes
+    global _allowed_media_domains, _allow_local_media_files
+    global _media_url_max_file_size_bytes
     _allowed_media_domains = frozenset(normalized_domains)
+    _allow_local_media_files = bool(allow_local_media_files)
     _media_url_max_file_size_bytes = max_file_size_mb * 1024 * 1024
     return normalized_domains
 
@@ -1825,6 +1833,44 @@ def _assert_media_url_allowed(url: str) -> None:
             f"Allowed domains: {sorted(_allowed_media_domains)}; "
             f"input domain: {hostname}"
         )
+
+
+def read_local_media_file(path: str, kind: str = "media") -> str:
+    """Validate a client-named local file of ``kind`` and return its real path.
+
+    Client media may name local files as a bare filesystem path or as a
+    ``file://`` URL. Honouring that gives the caller an arbitrary file read on
+    the server (``/etc/passwd``, credentials, mounted model directories, ...),
+    so it is gated behind ``--allow-local-media-files`` and shares the same size
+    cap as remote downloads.
+    """
+
+    if not _allow_local_media_files:
+        raise ValueError(
+            f"Local {kind} files are disabled on this server: client-supplied "
+            "filesystem paths and file:// URLs are not accepted. Pass "
+            "--allow-local-media-files to enable them."
+        )
+
+    resolved = os.path.realpath(path)
+    if _media_url_max_file_size_bytes:
+        try:
+            size = os.path.getsize(resolved)
+        except OSError as exc:
+            raise ValueError(
+                f"Invalid local {kind} file: {path!r} ({exc})"
+            ) from exc
+        if size > _media_url_max_file_size_bytes:
+            limit_mb = _media_url_max_file_size_bytes // (1024 * 1024)
+            raise ValueError(
+                f"Local {kind} file exceeds the {limit_mb} MiB limit: {path!r}"
+            )
+    return resolved
+
+
+def local_media_files_allowed() -> bool:
+    """Whether client requests may name local media files."""
+    return _allow_local_media_files
 
 
 def download_remote_media(url: str, timeout: float) -> bytes:
@@ -1943,9 +1989,15 @@ def load_audio(
         timeout = int(os.getenv("REQUEST_TIMEOUT", "5"))
         source = download_remote_media(audio_file, timeout=timeout)
     elif isinstance(audio_file, str) and audio_file.startswith("file://"):
-        source = unquote(urlparse(audio_file).path)
+        source = read_local_media_file(
+            unquote(urlparse(audio_file).path), kind="audio"
+        )
     elif isinstance(audio_file, str):
-        source = audio_file
+        source = (
+            read_local_media_file(audio_file, kind="audio")
+            if len(audio_file) <= 4096 and os.path.isfile(audio_file)
+            else audio_file
+        )
     else:
         raise ValueError(f"Invalid audio format: {audio_file}")
 
@@ -2215,14 +2267,21 @@ def get_image_bytes(image_file: Union[str, bytes]) -> bytes:
         _, encoded = image_file.split(",", 1)
         return pybase64.b64decode(encoded, validate=True)
     if image_file.startswith("file://"):
-        with open(unquote(urlparse(image_file).path), "rb") as f:
+        with open(
+            read_local_media_file(
+                unquote(urlparse(image_file).path), kind="image"
+            ),
+            "rb",
+        ) as f:
             return f.read()
     # Avoid passing a potentially multi-megabyte base64 payload to filesystem
     # APIs. On some platforms this raises ENAMETOOLONG before base64 decoding.
     if len(image_file) <= 4096:
         try:
             if os.path.isfile(image_file):
-                with open(image_file, "rb") as f:
+                with open(
+                    read_local_media_file(image_file, kind="image"), "rb"
+                ) as f:
                     return f.read()
         except OSError:
             # It is not a usable local path; handle it as raw base64 below.
@@ -2256,9 +2315,11 @@ def _normalize_video_input(
             _, encoded = video_file.split(",", 1)
             return pybase64.b64decode(encoded, validate=True)
         elif video_file.startswith("file://"):
-            return unquote(urlparse(video_file).path)
+            return read_local_media_file(
+                unquote(urlparse(video_file).path), kind="video"
+            )
         elif os.path.isfile(unquote(urlparse(video_file).path)):
-            return video_file
+            return read_local_media_file(video_file, kind="video")
         else:
             return pybase64.b64decode(video_file, validate=True)
     else:

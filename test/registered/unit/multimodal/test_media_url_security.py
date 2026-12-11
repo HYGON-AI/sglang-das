@@ -1,6 +1,7 @@
 """Security tests for client-supplied remote multimodal media URLs."""
 
 import http.server
+import os
 import threading
 import unittest
 from unittest.mock import patch
@@ -13,6 +14,8 @@ from sglang.srt.utils.common import (
     download_remote_media,
     get_image_bytes,
     load_audio,
+    local_media_files_allowed,
+    read_local_media_file,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -177,6 +180,117 @@ class TestMediaURLSecurity(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "not allowed"):
                         loader("https://blocked.example/media")
             self.assertEqual(download.call_count, 3)
+
+
+class TestLocalMediaFilePolicy(unittest.TestCase):
+    """Client-named local files (paths / file://) are gated by a server flag."""
+
+    def setUp(self):
+        import tempfile
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.local_file = os.path.join(self._tmp.name, "media.bin")
+        with open(self.local_file, "wb") as f:
+            f.write(b"local-media")
+
+    def tearDown(self):
+        configure_media_url_security([], 64, True)
+        self._tmp.cleanup()
+
+    def test_enabled_by_default(self):
+        self.assertTrue(local_media_files_allowed())
+        self.assertEqual(
+            read_local_media_file(self.local_file), os.path.realpath(self.local_file)
+        )
+        # file:// goes through the same gate and keeps video/audio paths intact.
+        self.assertEqual(
+            _normalize_video_input(f"file://{self.local_file}"),
+            os.path.realpath(self.local_file),
+        )
+
+    def test_disabled_rejects_every_loader(self):
+        configure_media_url_security([], 64, False)
+        self.assertFalse(local_media_files_allowed())
+
+        loaders = (
+            lambda: read_local_media_file(self.local_file),
+            lambda: get_image_bytes(f"file://{self.local_file}"),
+            lambda: get_image_bytes(self.local_file),
+            lambda: _normalize_video_input(f"file://{self.local_file}"),
+            lambda: _normalize_video_input(self.local_file),
+            lambda: load_audio(self.local_file),
+        )
+        for call in loaders:
+            with self.subTest(loader=call):
+                with self.assertRaisesRegex(ValueError, "disabled"):
+                    call()
+
+    def test_processor_init_preserves_disabled_policy(self):
+        from sglang.srt.multimodal.processors.base_processor import (
+            BaseMultimodalProcessor,
+        )
+
+        class Processor(BaseMultimodalProcessor):
+            async def process_mm_data_async(self, *args, **kwargs):
+                pass
+
+        class StopProcessorInit(Exception):
+            pass
+
+        class MmConfig:
+            allowed_media_domains = []
+            media_url_max_file_size_mb = 64
+            allow_local_media_files = False
+
+            @property
+            def mm_feature_transport(self):
+                raise StopProcessorInit
+
+        configure_media_url_security([], 64, False)
+        with patch(
+            "sglang.srt.multimodal.processors.base_processor.get_mm",
+            return_value=MmConfig(),
+        ):
+            with self.assertRaises(StopProcessorInit):
+                Processor(None, None, None, None)
+
+        self.assertFalse(local_media_files_allowed())
+        with self.assertRaisesRegex(ValueError, "disabled"):
+            get_image_bytes(f"file://{self.local_file}")
+
+    def test_policy_can_be_re_enabled(self):
+        configure_media_url_security([], 64, False)
+        with self.assertRaises(ValueError):
+            read_local_media_file(self.local_file)
+        configure_media_url_security([], 64, True)
+        self.assertEqual(
+            read_local_media_file(self.local_file), os.path.realpath(self.local_file)
+        )
+
+    def test_local_files_share_the_size_cap(self):
+        configure_media_url_security([], 1, True)
+        big = os.path.join(self._tmp.name, "big.bin")
+        with open(big, "wb") as f:
+            f.write(b"x" * (2 * 1024 * 1024))
+        with self.assertRaisesRegex(ValueError, "exceeds the 1 MiB limit"):
+            read_local_media_file(big)
+        # 0 disables the cap, matching the remote-download behaviour.
+        configure_media_url_security([], 0, True)
+        self.assertEqual(read_local_media_file(big), os.path.realpath(big))
+
+    def test_cli_flag(self):
+        import argparse
+
+        from sglang.srt.server_args import ServerArgs
+
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+
+        enabled = parser.parse_args([])
+        self.assertTrue(enabled.allow_local_media_files)
+
+        disabled = parser.parse_args(["--no-allow-local-media-files"])
+        self.assertFalse(disabled.allow_local_media_files)
 
 
 if __name__ == "__main__":
