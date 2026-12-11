@@ -1468,6 +1468,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         prefill_aux_index: int,
         dst_aux_ptrs: list[int],
     ):
+        # Prefill CP all-gathers before the aux slot is filled, so every CP rank
+        # holds the same payload. Sending it from each rank repeats the same
+        # bytes cp_size times; rank 0 covers it.
+        if (
+            self.attn_cp_size > 1
+            and self.attn_cp_rank != 0
+            and not envs.SGLANG_MOONCAKE_SEND_AUX_TCP.get()
+        ):
+            return 0
+
         # TODO(shangming): Fix me when nvlink_transport of Mooncake is bug-free
         if (
             self.enable_custom_mem_pool and self.custom_mem_pool_type == "NVLINK"
