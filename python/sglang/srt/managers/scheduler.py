@@ -4396,7 +4396,12 @@ class Scheduler(
                 self.tree_cache.ready_to_load_host_cache()
             )
 
-        new_batch.prepare_for_extend()
+        if self.waiting_queue and getattr(self.tree_cache, "enable_mamba_extra_buffer", False):
+            from sglang.srt.managers.pending_prefix_checkpoint import prepare_with_pending_prefixes
+
+            prepare_with_pending_prefixes(new_batch, self.waiting_queue)
+        else:
+            new_batch.prepare_for_extend()
 
         if self.tp_worker.model_runner.prefill_aware_swa:
             for req in can_run_list:
