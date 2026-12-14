@@ -1329,9 +1329,7 @@ class ShmPointerMMData:
         self.dtype = state["dtype"]
         self.precomputed_hash = state.get("precomputed_hash")
         self._shm_handle = shared_memory.SharedMemory(name=self.shm_name)
-        self._private_view = (
-            sys.platform == "linux" and os.getenv("SGLANG_MM_SHM_COW") == "1"
-        )
+        self._private_view = sys.platform == "linux" and envs.SGLANG_MM_SHM_COW.get()
         if self._private_view:
             # frombuffer keeps this separate mapping alive until the last storage
             # alias dies. Writes stay private to this receiver, as with clone().

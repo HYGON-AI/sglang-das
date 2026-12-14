@@ -96,7 +96,43 @@ def flash_attn_with_kvcache(
     ver=3,
     out=None,
     layout=None,
+    native_fp8_descales: Optional[
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    ] = None,
 ):
+    if native_fp8_descales is not None:
+        # The native BSHD API takes packed [T,H,D] for prefill and [B,1,H,D]
+        # for decode. Pass static length bounds to avoid host reads in a graph.
+        output_dtype = out.dtype if out is not None else q.dtype
+        q = q.to(k_cache.dtype)
+        if cu_seqlens_q is None:
+            q = q.unsqueeze(1)
+            if out is not None:
+                out = out.unsqueeze(1)
+        q_descale, k_descale, v_descale = native_fp8_descales
+        return flash_attn_with_kvcache_interface(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            block_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=page_table.shape[1] * k_cache.shape[1],
+            layout="bshd",
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_size=window_size,
+            softcap=softcap,
+            s_aux=sinks,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            is_bf16_output=output_dtype != torch.float16,
+            out=out,
+            return_softmax_lse=return_softmax_lse,
+        )
+
     if layout == "bhsd":
         if not _is_hcu:
             raise ValueError("bhsd layout is reserved for HCU HND KV cache")
