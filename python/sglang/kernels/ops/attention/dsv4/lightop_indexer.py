@@ -79,6 +79,34 @@ def candidate_block_mask(
 
 
 @functools.cache
+def lightop_candidate_mask_free_available() -> bool:
+    """Check the ids-only form of the fused selector, which never allocates the
+    [B,W] mask. Older LightOp builds only expose the mask-returning form."""
+    if not lightop_candidate_mask_available():
+        return False
+    _, attention = _lightop_modules()
+    return bool(
+        getattr(attention.dsv41_select_candidate_blocks, "supports_mask_free", False)
+    )
+
+
+def candidate_block_ids(
+    logits: torch.Tensor, seq_lens: torch.Tensor, topk_blocks: int
+) -> torch.Tensor:
+    """Block ids alone: the bool [B,W] mask is neither allocated nor written."""
+    if not lightop_candidate_mask_free_available():
+        raise RuntimeError(
+            "candidate_block_ids requires a LightOp build whose "
+            "dsv41_select_candidate_blocks accepts return_mask=False; "
+            "rebuild or upgrade LightOp"
+        )
+    _, attention = _lightop_modules()
+    return attention.dsv41_select_candidate_blocks(
+        logits, _int32_lens(seq_lens), topk_blocks, return_mask=False
+    )
+
+
+@functools.cache
 def lightop_paged_indexer_available() -> bool:
     """True when the paged fp4 decode indexer can run on LightOp: HCU, the flag
     on, and a LightOp build providing the paged ABI and the candidate table."""

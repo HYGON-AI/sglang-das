@@ -4796,12 +4796,15 @@ class DeepseekV4AttnBackend(
                     lens = compress_lens[pub_lo:pub_hi, None]
                     # LightOp initializes logits to -inf and only writes
                     # [ks, ke), so future columns are already masked.
-                    mask, ids = select_candidate_blocks(
+                    # Only the block ids are published; the position-level mask
+                    # is the same information expanded, so it is not requested.
+                    ids = select_candidate_blocks(
                         scores,
                         lens,
                         indexer.candidate_topk_blocks,
                         indexer.candidate_block_size,
                         return_block_ids=True,
+                        return_mask=False,
                     )
                     if publish[request].shape[1] == 0 and ids.shape[1] > 0:
                         publish[request] = torch.empty(
@@ -4811,7 +4814,7 @@ class DeepseekV4AttnBackend(
                         )
                     if ids.shape[1] > 0:
                         publish[request][pub_rows].copy_(ids)
-                    del scores, mask, ids
+                    del scores, ids
                 elif consume is not None and blocks is None:
                     local_rows = slice(lo - start, hi - start)
                     request_rows = slice(lo - base, hi - base)
