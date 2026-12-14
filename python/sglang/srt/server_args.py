@@ -1878,6 +1878,18 @@ class ServerArgs:
         ),
         NS("exec.kernel"),
     ] = "auto"
+    gemm_backend: A[
+        Optional[str],
+        Arg(
+            help=(
+                "Override dense BF16 and dynamic per-channel FP8 GEMMs on gfx946. "
+                "Use 'torch' for PyTorch or 'boltops-auto' for BoltOps dispatch. "
+                "Takes precedence over --bf16-gemm-backend."
+            ),
+            choices=["boltops-auto", "torch"],
+        ),
+        NS("exec.kernel"),
+    ] = None
     dsa_prefill_backend: A[
         Optional[str],
         Arg(

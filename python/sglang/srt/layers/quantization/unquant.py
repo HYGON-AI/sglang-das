@@ -46,6 +46,7 @@ from sglang.srt.layers.quantization.base_config import (
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.runtime_context import (
+    get_context,
     get_exec,
     get_lora,
 )
@@ -54,6 +55,7 @@ from sglang.srt.utils import (
     get_bool_env_var,
     is_cpu,
     is_cuda,
+    is_gfx946,
     is_hip,
     is_npu,
     set_weight_attrs,
@@ -183,7 +185,10 @@ def initialize_bf16_gemm_config(server_args: ServerArgs) -> None:
 
     from sglang.srt.utils import is_sm100_supported
 
-    backend_str = server_args.bf16_gemm_backend
+    override = getattr(server_args, "gemm_backend", None)
+    if override is not None and not is_gfx946():
+        raise ValueError("--gemm-backend requires gfx946")
+    backend_str = override or server_args.bf16_gemm_backend
     if backend_str == "auto" and is_sm100_supported():
         backend_str = (
             "torch"
@@ -198,7 +203,9 @@ def initialize_bf16_gemm_config(server_args: ServerArgs) -> None:
             raise ValueError("BoltOPs requires HIP and non-deterministic-inference mode")
         from boltops.gemm import gemm_a16w16
 
-        logger.info("BF16 GEMM dispatch: %s -> %s", __file__, gemm_a16w16.__code__.co_filename)
+        logger.info(
+            "BF16 GEMM dispatch: %s via %s", backend.value, gemm_a16w16.__module__
+        )
     if backend.is_gemv():
         if torch.cuda.get_device_capability()[0] != 9:
             raise ValueError("--bf16-gemm-backend gemv requires SM90 (Hopper)")
@@ -299,6 +306,12 @@ def bf16_gemm_dispatch(
             *x.shape[:-1], -1
         )
     return F.linear(x, weight, bias)
+
+
+def get_gemm_backend() -> Optional[str]:
+    if not get_context().is_config_namespace_published("exec"):
+        return None
+    return getattr(get_exec().kernel, "gemm_backend", None)
 
 
 def get_bf16_gemm_backend() -> Bf16GemmBackend:
@@ -408,7 +421,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
             )
             if result is not None:
                 return result
-        elif _use_aiter and type(layer.weight.data) is torch.Tensor:
+        elif (
+            _use_aiter
+            and get_gemm_backend() != "torch"
+            and type(layer.weight.data) is torch.Tensor
+        ):
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
 
         elif (
