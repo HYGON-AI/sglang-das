@@ -25,6 +25,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
+from sglang.srt.utils import is_gfx946
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
@@ -55,6 +56,7 @@ class ChunkCache(BasePrefixCache):
         # every page in this row. Keep the general deduplication path for other caches.
         self._use_owned_page_segments = (
             envs.SGLANG_KV_FREE_OWNED_SEGMENTS.get()
+            and is_gfx946(self.device)
             and type(self) is ChunkCache
             and type(self.token_to_kv_pool_allocator) is PagedTokenToKVPoolAllocator
             and not params.is_eagle

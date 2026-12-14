@@ -22,6 +22,7 @@ from torch import nn
 from sglang.srt.distributed import (
     get_pp_group,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.communicator import LayerCommunicator, LayerScatterModes
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import QKVParallelLinear, RowParallelLinear
@@ -38,8 +39,15 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Phase,
     check_cuda_graph_backend,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
-from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    ForwardMode,
+    PPProxyTensors,
+)
+from sglang.srt.model_executor.forward_context import (
+    get_attn_backend,
+    get_token_to_kv_pool,
+)
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -57,6 +65,7 @@ from sglang.srt.utils import (
     add_prefix,
     get_bool_env_var,
     is_cuda,
+    is_gfx946,
     is_hcu,
     is_hip,
     is_npu,
@@ -72,6 +81,11 @@ _is_hip = is_hip()
 _is_hcu = is_hcu()
 _is_npu = is_npu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_prefill_qk_mode = (
+    envs.SGLANG_SHB_FUSE_PREFILL_QK_MROPE.get() if is_gfx946() else 0
+)
+if _prefill_qk_mode in (1, 2):
+    from sglang.kernels.ops.attention.mrope import try_fused_qk_norm_mrope
 
 _has_fused_qk_norm_mrope = False
 if _use_aiter:
@@ -82,6 +96,27 @@ if _use_aiter:
         logger.info("aiter fused_qk_norm_mrope_3d kernel available")
     except ImportError:
         pass
+
+# Plain (1-D) RoPE variant of the fused QK-norm + cache kernel below. Text-only
+# VL batches have three identical mRoPE planes, so the 3-D kernel's work
+# collapses to plain RoPE; this variant skips the plane handling entirely.
+_has_fused_qk_norm_rope_pts = False
+if (
+    envs.SGLANG_USE_AITER_QK_FUSED_ROPE.get()
+    and is_gfx946()
+    and not get_bool_env_var("SGLANG_KV_LAYOUT_HCU_FA", default="true")
+    and not get_bool_env_var("SGLANG_USE_HND_KVCACHE")
+):
+    try:
+        from aiter.ops.fused_qk_norm_rope_cache_quant import (
+            fused_qk_norm_rope_cache_pts_quant_shuffle,
+        )
+
+        _has_fused_qk_norm_rope_pts = True
+        logger.info("aiter fused_qk_norm_rope_cache_pts kernel available")
+    except ImportError:
+        pass
+
 
 if _is_npu:
     from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
@@ -188,6 +223,24 @@ class Qwen3Attention(nn.Module):
         )
         self.alt_stream = alt_stream
         self.layer_id = layer_id
+        self.use_prefill_qk_norm_mrope = (
+            _prefill_qk_mode in (1, 2)
+            and not _use_fused_qwen_bailing_rotary
+            and not get_exec().deterministic.enable_deterministic_inference
+            and get_exec().deterministic.rl_on_policy_target is None
+            and self.q_norm.variance_epsilon == self.k_norm.variance_epsilon
+            and isinstance(self.rotary_emb, MRotaryEmbedding)
+            and self.rotary_emb.rotary_dim == self.head_dim
+            and self.rotary_emb.is_neox_style
+            and self.rotary_emb.mrope_interleaved
+            and not self.rotary_emb.mrope_interleaved_glm
+            and not self.rotary_emb._force_native
+        )
+        if self.use_prefill_qk_norm_mrope and layer_id == 0:
+            logger.info(
+                "Prefill: packed QK RMSNorm + mRoPE enabled (mode %d)",
+                _prefill_qk_mode,
+            )
         if get_server_args().kv_cache_dtype == "fp8_e4m3":
             self.kv_cache_dtype = torch.float8_e4m3fn
         elif get_server_args().kv_cache_dtype == "fp8_e5m2":
@@ -208,8 +261,79 @@ class Qwen3Attention(nn.Module):
             self._fused_k_scale = torch.tensor(1.0, dtype=torch.float32, device="cpu")
             self._fused_v_scale = torch.tensor(1.0, dtype=torch.float32, device="cpu")
 
+        # Same kernel family, 1-D rotary. head_dim 128 and fp8 KV are what the
+        # shipped module is specialised for; anything else stays on the split
+        # norm + mrope + store path.
+        self._fused_rope_k_scale = None
+        self._fused_rope_v_scale = None
+        self.use_fused_qk_norm_rope_pts = (
+            _has_fused_qk_norm_rope_pts
+            and self.head_dim == 128
+            and getattr(self, "kv_cache_dtype", None) == torch.float8_e4m3fn
+            and getattr(self.rotary_emb, "rotary_dim", None) == self.head_dim
+            and hasattr(self.rotary_emb, "cos_sin_cache")
+        )
+        if self.use_fused_qk_norm_rope_pts:
+            self._fused_rope_k_scale = torch.tensor(
+                1.0, dtype=torch.float32, device="cpu"
+            )
+            self._fused_rope_v_scale = torch.tensor(
+                1.0, dtype=torch.float32, device="cpu"
+            )
+
+    def _get_prefill_fp8_kv_cache(self, forward_batch):
+        slots = forward_batch.out_cache_loc
+        backend = get_attn_backend()
+        if (
+            self.attn.k_scale is not None
+            or self.attn.v_scale is not None
+            or not getattr(backend, "_use_native_fp8_kvcache", False)
+            or self.attn.logit_cap
+            or backend.fa_skip_kv_cache
+            or backend._use_hcu_bhsd
+            or backend._use_hcu_legacy_layout
+            or backend.use_sliding_window_kv_pool
+            or backend.attn_cp_size != 1
+            or slots is None
+        ):
+            return None
+
+        pool = get_token_to_kv_pool()
+        if pool.page_size != 128 or getattr(pool, "kv_cache_layout", None) != "nhd":
+            return None
+        k_cache, v_cache = pool.get_kv_buffer(self.attn.layer_id)
+        return k_cache, v_cache, slots
+
     def forward_prepare_native(self, positions, hidden_states, forward_batch):
         qkv, _ = self.qkv_proj(hidden_states)
+        if (
+            self.use_prefill_qk_norm_mrope
+            and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and qkv.ndim == 2
+            and qkv.shape[0] >= 128
+            and qkv.dtype == torch.bfloat16
+            and not forward_batch.contains_mm_inputs()
+        ):
+            self.rotary_emb._match_cos_sin_cache_dtype(qkv)
+            kv_cache = (
+                self._get_prefill_fp8_kv_cache(forward_batch)
+                if _prefill_qk_mode == 2
+                else None
+            )
+            fused = try_fused_qk_norm_mrope(
+                qkv,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self.rotary_emb.cos_sin_cache,
+                positions,
+                self.q_norm.variance_epsilon,
+                num_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                mrope_section=self.rotary_emb.mrope_section,
+                kv_cache=kv_cache,
+            )
+            if fused is not None:
+                return fused
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         if _is_hcu and _use_fused_qwen_bailing_rotary:
             # Fused RMSNorm + RoPE + kv_store path through custom op.
@@ -339,6 +463,69 @@ class Qwen3Attention(nn.Module):
         q = q_out.reshape(num_tokens, -1)
         return q, None, None
 
+    def forward_prepare_aiter_fused_rope(self, positions, hidden_states, forward_batch):
+        """QK-norm + RoPE + FP8 quant + paged scatter in one HIP kernel.
+
+        1-D counterpart of forward_prepare_aiter_fused_mrope. Returns
+        (q, None, None); the caller must pass save_kv_cache=False so the
+        backend does not write the cache a second time.
+        """
+        qkv, _ = self.qkv_proj(hidden_states)
+        num_tokens = qkv.shape[0]
+
+        qkv_3d = qkv.view(num_tokens, -1, self.head_dim)
+
+        token_to_kv_pool = get_token_to_kv_pool()
+        k_cache, v_cache = token_to_kv_pool.get_kv_buffer(self.attn.layer_id)
+        slot_mapping = forward_batch.out_cache_loc
+
+        cos_sin = self.rotary_emb.cos_sin_cache
+        if cos_sin.dtype != qkv.dtype:
+            cos_sin = cos_sin.to(dtype=qkv.dtype)
+
+        pos = positions if positions.dim() == 1 else positions[0]
+        if pos.dtype != torch.int64:
+            pos = pos.to(torch.int64)
+
+        q_out = torch.empty(
+            num_tokens,
+            self.num_heads,
+            self.head_dim,
+            dtype=qkv.dtype,
+            device=qkv.device,
+        )
+
+        fused_qk_norm_rope_cache_pts_quant_shuffle(
+            qkv_3d,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            cos_sin,
+            pos,
+            num_tokens,
+            self.num_heads,
+            self.num_kv_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            self.rotary_emb.is_neox_style,
+            self.q_norm.variance_epsilon,
+            q_out,
+            k_cache,
+            v_cache,
+            slot_mapping,
+            self._fused_rope_k_scale,
+            self._fused_rope_v_scale,
+            None,
+            None,
+            False,
+            False,
+            0,
+            0,
+            0,
+        )
+
+        q = q_out.reshape(num_tokens, -1)
+        return q, None, None
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -349,13 +536,36 @@ class Qwen3Attention(nn.Module):
             hidden_states = hidden_states.bfloat16()
 
         save_kv_cache = True
+        is_decode = forward_batch.forward_mode.is_decode()
+        deterministic_ok = get_exec().deterministic.rl_on_policy_target is None
+        use_aiter_fused_rope = (
+            self.use_fused_qk_norm_rope_pts
+            and is_decode
+            and deterministic_ok
+            and not get_exec().deterministic.enable_deterministic_inference
+            and get_token_to_kv_pool().page_size == 128
+            and (
+                positions.ndim == 1
+                or (
+                    positions.ndim == 2
+                    and positions.shape[0] == 3
+                    and not forward_batch.contains_mm_inputs()
+                )
+            )
+            and getattr(get_attn_backend(), "_use_native_fp8_kvcache", False)
+            and self.attn.k_scale is None
+            and self.attn.v_scale is None
+        )
         use_aiter_fused = (
-            self.use_fused_qk_norm_mrope
-            and forward_batch.forward_mode.is_decode()
-            and get_exec().deterministic.rl_on_policy_target is None
+            self.use_fused_qk_norm_mrope and is_decode and deterministic_ok
         )
 
-        if use_aiter_fused:
+        if use_aiter_fused_rope:
+            q, k, v = self.forward_prepare_aiter_fused_rope(
+                positions, hidden_states, forward_batch
+            )
+            save_kv_cache = False
+        elif use_aiter_fused:
             q, k, v = self.forward_prepare_aiter_fused_mrope(
                 positions, hidden_states, forward_batch
             )
@@ -366,6 +576,8 @@ class Qwen3Attention(nn.Module):
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
             )
+            if self.use_prefill_qk_norm_mrope and k is None and v is None:
+                save_kv_cache = False
         else:
             q, k, v = self.forward_prepare_npu(
                 positions=positions,

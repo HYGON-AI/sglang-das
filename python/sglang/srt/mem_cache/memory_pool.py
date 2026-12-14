@@ -89,6 +89,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_float4_e2m1fn_x2,
+    is_gfx946,
     is_hcu,
     is_hip,
     is_npu,
@@ -205,8 +206,6 @@ def _set_kv_buffer_impl(
             indices,
             row_dim,
         )
-
-    from sglang.srt.model_executor.runner import get_is_capture_mode
 
     k_cache[indices] = k
     v_cache[indices] = v
@@ -2134,7 +2133,11 @@ class MHATokenToKVPool(KVCache):
         self._finalize_allocation_log(size)
 
         # for store_cache JIT kernel
-        self.fuse_unit_scale_fp8_store = envs.SGLANG_FUSE_UNIT_SCALE_FP8_KV_STORE.get()
+        self.fuse_unit_scale_fp8_store = (
+            envs.SGLANG_FUSE_UNIT_SCALE_FP8_KV_STORE.get()
+            and self.kv_cache_layout == "nhd"
+            and is_gfx946(self.device)
+        )
         self.row_dim = self.head_num * self.head_dim
         self.v_row_dim = self.head_num * self.v_head_dim
 
@@ -2673,6 +2676,8 @@ class MHATokenToKVPool(KVCache):
             and cache_k.shape[1:].numel() == self.row_dim
             and cache_v.shape[1:].numel() == self.v_row_dim
             and cache_k.stride(-1) == cache_v.stride(-1) == 1
+            and cache_k.stride(1) == cache_k.shape[-1]
+            and cache_v.stride(1) == cache_v.shape[-1]
             and cache_k.shape[0] == cache_v.shape[0] == loc.numel()
             and loc.is_contiguous()
         )
@@ -2734,8 +2739,6 @@ class MHATokenToKVPool(KVCache):
             cache_v = cache_v.view(self.store_dtype)
 
         if _kv_layout_hcu_fa and not self.use_hnd:
-            from sglang.srt.model_executor.runner import get_is_capture_mode
-
             page_idxs = loc // self.page_size
             offsets = loc % self.page_size
             self.k_buffer[layer_id - self.start_layer][
