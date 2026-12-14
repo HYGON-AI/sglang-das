@@ -31,8 +31,9 @@ from sglang.srt.layers.quantization.fp8_utils import (
     requant_block_scale_ue8m0_for_deepgemm,
     validate_fp8_block_shape,
 )
+from sglang.srt.layers.quantization.unquant import get_gemm_backend
 from sglang.srt.layers.quantization.utils import requantize_with_max_scale
-from sglang.srt.utils import get_bool_env_var, is_hip
+from sglang.srt.utils import get_bool_env_var, is_gfx946, is_hip
 
 __all__ = ["CompressedTensorsW8A8Fp8"]
 
@@ -57,6 +58,13 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
         self.weight_quant = weight_quant
         self.strategy = self.weight_quant.strategy
         self.is_static_input_scheme = is_static_input_scheme
+        self.channel_fp8_backend = (
+            get_gemm_backend()
+            if is_gfx946()
+            and self.strategy == QuantizationStrategy.CHANNEL
+            and not self.is_static_input_scheme
+            else None
+        )
         self.weight_block_size = self.weight_quant.block_structure
         if self.weight_block_size is not None:
             self.w8a8_block_fp8_linear = dispatch_w8a8_block_fp8_linear()
@@ -171,8 +179,8 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
         elif self.strategy == QuantizationStrategy.CHANNEL:
             weight = layer.weight
 
-            if _use_lightop_channel_fp8:
-                # LightOp BW1100 kernels use OCP E4M3 in [N,K] layout. Keep
+            if self.channel_fp8_backend is not None or _use_lightop_channel_fp8:
+                # The channelwise kernels use OCP E4M3 in [N,K] layout. Keep
                 # checkpoint weights intact instead of converting to FNUZ.
                 weight_scale = layer.weight_scale.data
             elif is_fp8_fnuz():
@@ -188,7 +196,7 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
             else:
                 weight_scale = layer.weight_scale.data
 
-            if _use_lightop_channel_fp8:
+            if self.channel_fp8_backend is not None or _use_lightop_channel_fp8:
                 layer.weight = Parameter(weight.data.contiguous(), requires_grad=False)
             elif _use_aiter:
                 # keep the weight as (N, K)
@@ -246,6 +254,49 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
         input_quant_args: Optional[list[torch.Tensor]] = None,
         silu_quant_args: Optional[list[torch.Tensor]] = None,
     ) -> torch.Tensor:
+        if self.channel_fp8_backend is not None:
+            if isinstance(x, tuple):
+                q, input_scale = x[:2]
+                output_dtype = x[2] if len(x) > 2 else layer.orig_dtype
+                input_shape = q.shape
+                q = q.reshape(-1, q.shape[-1]).to(layer.weight.dtype).contiguous()
+            else:
+                from lightop.quant.fp8 import per_token_quant_fp8
+
+                output_dtype = x.dtype
+                input_shape = x.shape
+                q, input_scale = per_token_quant_fp8(
+                    x.reshape(-1, x.shape[-1]).contiguous(), dtype=layer.weight.dtype
+                )
+
+            # A fused producer may return a single scale. Both rowwise GEMM
+            # interfaces accept one contiguous FP32 scale per token.
+            input_scale = (
+                input_scale.float().reshape(-1, 1).expand(q.shape[0], 1).contiguous()
+            )
+            if self.channel_fp8_backend == "torch":
+                output = torch._scaled_mm(
+                    q,
+                    layer.weight.T,
+                    scale_a=input_scale,
+                    scale_b=layer.weight_scale.T.contiguous(),
+                    bias=bias,
+                    out_dtype=output_dtype,
+                )
+            else:
+                from boltops.gemm import gemm_a8w8
+
+                output = gemm_a8w8(
+                    q,
+                    layer.weight,
+                    input_scale,
+                    layer.weight_scale,
+                    bias=bias,
+                    dtype=output_dtype,
+                    backend="auto",
+                )
+            return output.reshape(*input_shape[:-1], layer.weight.shape[0])
+
         if _use_lightop_channel_fp8 and self.strategy == QuantizationStrategy.CHANNEL:
             return apply_fp8_lightop_channelwise_linear(
                 input=x,

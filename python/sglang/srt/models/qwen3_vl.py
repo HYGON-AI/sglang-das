@@ -48,6 +48,7 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import (
     BoltOpsBF16LinearMethod,
     UnquantizedLinearMethod,
+    get_gemm_backend,
 )
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
@@ -252,7 +253,7 @@ class Qwen3_VisionBlock(nn.Module):
         )
 
         # The gfx946 DTK biased BF16 GEMM stalls in these two ViT projections.
-        if self.attn.tp_size == 1 and is_gfx946():
+        if self.attn.tp_size == 1 and is_gfx946() and get_gemm_backend() is None:
             for proj in (self.attn.qkv_proj, self.mlp.linear_fc1):
                 if (
                     type(proj.quant_method) is UnquantizedLinearMethod
