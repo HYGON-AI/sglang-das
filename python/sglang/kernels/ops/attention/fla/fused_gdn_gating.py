@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.environ import envs
+from sglang.srt.utils import is_gfx946
 
 # g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
 # beta_output = b.sigmoid()
@@ -49,6 +51,21 @@ def fused_gdn_gating(
     beta: float = 1.0,
     threshold: float = 20.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+
+    if is_gfx946() and (
+        envs.SGLANG_USE_BOLTOPS_GDN.get()
+        or envs.SGLANG_USE_BOLTOPS_GDN_QKVZBA_SPLIT.get()
+    ):
+        from boltops.fla.gdn import fused_gdn_gating as _boltops_fused_gdn_gating
+
+        return _boltops_fused_gdn_gating(
+            A_log=A_log,
+            a=a,
+            b=b,
+            dt_bias=dt_bias,
+            beta=beta,
+            threshold=threshold,
+        )
     batch, num_heads = a.shape
     seq_len = 1
     stride_a = a.stride(0)

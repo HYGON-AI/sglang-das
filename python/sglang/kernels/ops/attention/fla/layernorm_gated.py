@@ -21,6 +21,7 @@ from einops import rearrange
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -32,6 +33,7 @@ from sglang.srt.utils import (
     device_context,
     get_bool_env_var,
     is_cpu,
+    is_gfx946,
     is_npu,
     next_power_of_2,
 )
@@ -343,6 +345,29 @@ def rms_norm_gated(
     activation: str = "swish",
 ):
     """If z is not None, we do norm(x) * silu(z) if norm_before_gate, else norm(x * silu(z))"""
+
+    if envs.SGLANG_USE_BOLTOPS_GDN.get() and is_gfx946():
+        if (
+            bias is None
+            and z is not None
+            and norm_before_gate
+            and is_rms_norm
+            and activation in ("swish", "silu")
+            and (group_size is None or group_size == x.shape[-1])
+        ):
+            from boltops.fla.gdn import rms_norm_gated as _boltops_rms_norm_gated
+
+            return _boltops_rms_norm_gated(
+                x=x,
+                weight=weight,
+                bias=bias,
+                z=z,
+                eps=eps,
+                group_size=group_size,
+                norm_before_gate=norm_before_gate,
+                is_rms_norm=is_rms_norm,
+                activation=activation,
+            )
 
     x_shape_og = x.shape
     # reshape input data into 2D tensor

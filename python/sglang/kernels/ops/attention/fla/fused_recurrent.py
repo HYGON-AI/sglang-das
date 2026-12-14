@@ -14,7 +14,8 @@ import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.op import exp
 from sglang.kernels.ops.attention.fla.utils import input_guard
-from sglang.srt.utils import get_bool_env_var
+from sglang.srt.environ import envs
+from sglang.srt.utils import get_bool_env_var, is_gfx946
 
 _use_decode_aiter_linear_attn = get_bool_env_var("SGLANG_USE_AITER_LINEAR_ATTN")
 
@@ -375,7 +376,24 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     stride_init_state_token = initial_state.stride(0)
     stride_final_state_token = initial_state.stride(0)
     stride_indices_seq = ssm_state_indices.stride(0)
+    if envs.SGLANG_USE_BOLTOPS_GDN.get() and is_gfx946():
+        from boltops.fla.gdn import (
+            fused_recurrent_gated_delta_rule_packed_decode as _boltops_fused_recurrent_gated_delta_rule_packed_decode,
+        )
 
+        return _boltops_fused_recurrent_gated_delta_rule_packed_decode(
+            mixed_qkv=mixed_qkv,
+            a=a,
+            b=b,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale=scale,
+            initial_state=initial_state,
+            out=out,
+            ssm_state_indices=ssm_state_indices,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            null_state_index=-1,
+        )
     if not _use_decode_aiter_linear_attn:
         NV = triton.cdiv(V, BV)
         grid = (NV, B * HV)
