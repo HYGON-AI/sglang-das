@@ -1,3 +1,4 @@
+from functools import partial
 from typing import Optional, Tuple, Union
 
 import torch
@@ -8,6 +9,7 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_update,
 )
 from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.layers.attention.linear.utils import (
@@ -24,6 +26,7 @@ from sglang.srt.utils import (
     get_bool_env_var,
     is_cpu,
     is_cuda,
+    is_gfx946,
     is_hcu,
     is_hip,
     is_npu,
@@ -33,7 +36,12 @@ from sglang.srt.utils.common import rank0_log
 
 _is_hcu = is_hcu()
 _is_hip = is_hip()
-_use_hcu_causal_conv1d = False
+_boltops_fused_decode = None
+if envs.SGLANG_USE_BOLTOPS_GDN_DECODE_FUSED.get() and is_gfx946():
+    from boltops.fla.gdn import (
+        fused_conv1d_update_gdn_packed_decode as _boltops_fused_decode,
+    )
+
 
 if not is_cpu():
     from sglang.kernels.ops.attention.fla.chunk_delta_h import (
@@ -75,23 +83,50 @@ elif is_cpu():
     causal_conv1d_update = causal_conv1d_update_cpu
     fused_gdn_gating = torch.ops.sgl_kernel.fused_gdn_gating_cpu
 
-if _is_hcu and get_bool_env_var("SGLANG_USE_CAUSAL_CONV1D"):
+gdn_causal_conv1d_fn = causal_conv1d_fn
+gdn_causal_conv1d_update = causal_conv1d_update
+_use_boltops_causal_conv1d = (
+    envs.SGLANG_USE_BOLTOPS_CAUSAL_CONV1D.get() and is_gfx946()
+)
+if _use_boltops_causal_conv1d:
+    try:
+        from boltops.generic import causal_conv1d_fn as boltops_causal_conv1d_fn
+        from boltops.generic import causal_conv1d_update as boltops_causal_conv1d_update
+    except ImportError as exc:
+        rank0_log(
+            f"BoltOps causal_conv1d import failed ({exc}); trying HCU causal_conv1d."
+        )
+    else:
+        # Basic decode arguments would select the vLLM port in auto mode.
+        gdn_causal_conv1d_fn = partial(boltops_causal_conv1d_fn, backend="sglang")
+        gdn_causal_conv1d_update = partial(
+            boltops_causal_conv1d_update, backend="sglang"
+        )
+        rank0_log(
+            "Using BoltOps causal_conv1d for GDN prefill and decode (sglang backend)."
+        )
+
+if (
+    _is_hcu
+    and gdn_causal_conv1d_fn is causal_conv1d_fn
+    and (_use_boltops_causal_conv1d or get_bool_env_var("SGLANG_USE_CAUSAL_CONV1D"))
+):
     try:
         from causal_conv1d import causal_conv1d_fn_hcu
         from causal_conv1d.causal_conv1d_interface import (
             causal_conv1d_update as causal_conv1d_update_hcu,
         )
-
-        _use_hcu_causal_conv1d = True
-        rank0_log(
-            "Using HCU causal_conv1d for GDN decode/prefill "
-            "(target_verify still uses Triton for MTP intermediate window)."
-        )
     except ImportError as exc:
-        rank0_log(
-            "SGLANG_USE_CAUSAL_CONV1D=1 but HCU causal_conv1d import failed "
-            f"({exc}); falling back to Triton."
-        )
+        rank0_log(f"HCU causal_conv1d import failed ({exc}); falling back to Triton.")
+    else:
+
+        def gdn_causal_conv1d_fn(x, weight, bias, *, conv_states, **kwargs):
+            return causal_conv1d_fn_hcu(
+                x, weight, bias, initial_states=conv_states, **kwargs
+            )
+
+        gdn_causal_conv1d_update = causal_conv1d_update_hcu
+        rank0_log("Using HCU causal_conv1d for GDN decode/prefill.")
 
 
 def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
@@ -168,8 +203,18 @@ class GDNKernelDispatcher:
         self.tree_verify_kernel = triton_kernel
 
         cutedsl_kernel = None
+        flash_qla_kernel = None
+        if decode_backend.is_flash_qla() or prefill_backend.is_flash_qla():
+            from sglang.srt.layers.attention.linear.kernels.gdn_flashqla import (
+                FlashQlaGDNKernel,
+            )
+
+            flash_qla_kernel = FlashQlaGDNKernel()
+
         if decode_backend.is_triton():
             self.decode_kernel = triton_kernel
+        elif decode_backend.is_flash_qla():
+            self.decode_kernel = flash_qla_kernel
         elif decode_backend.is_intel_xpu():
             if not is_xpu():
                 raise ValueError("--linear-attn-backend intel_xpu requires Intel XPU")
@@ -204,6 +249,8 @@ class GDNKernelDispatcher:
 
         if prefill_backend.is_triton():
             self.extend_kernel = triton_kernel
+        elif prefill_backend.is_flash_qla():
+            self.extend_kernel = flash_qla_kernel
         elif prefill_backend.is_intel_xpu():
             if not is_xpu():
                 raise ValueError("--linear-attn-backend intel_xpu requires Intel XPU")
@@ -416,9 +463,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
     def __init__(self, model_runner: ModelRunner):
         _validate_gdn_linear_attn_backends(model_runner.linear_attn_backends)
         super().__init__(model_runner)
-        self.conv_states_shape = (
-            model_runner.req_to_token_pool.mamba_pool.mamba_cache.conv[0].shape
-        )
+        cache = self.req_to_token_pool.mamba_pool.mamba_cache
+        self.conv_states_shape = cache.conv[0].shape
         if not is_cpu() and not is_npu():
             assert (
                 self.conv_states_shape[-1] < FLA_CHUNK_SIZE
@@ -438,8 +484,66 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         )
 
+        args = model_runner.server_args
+        self._boltops_conv_buffers = None
+        self._enable_boltops_fused_decode = (
+            _boltops_fused_decode is not None
+            and args.tp_size == args.dp_size == args.pp_size == 1
+            and args.disable_radix_cache
+            and not args.enable_mixed_chunk
+            and not args.enable_page_major_kv_layout
+            and not args.speculative_algorithm
+            and not args.enable_linear_replayssm
+            and not args.enable_linear_replayssm_spec
+            and args.disaggregation_mode == "null"
+            and is_gfx946(self.device)
+            and cache.conv[0].ndim == 4
+            and cache.temporal.ndim == 5
+            and cache.conv[0].shape[:2] == cache.temporal.shape[:2]
+            and cache.conv[0].dtype == cache.temporal.dtype == torch.bfloat16
+            and cache.conv[0].shape[-2:] == (8192, 3)
+            and cache.temporal.shape[-3:] == (32, 128, 128)
+            and cache.conv[0].is_contiguous()
+            and cache.temporal.is_contiguous()
+        )
+        if self._enable_boltops_fused_decode:
+            rank0_log(
+                "GDN Decode uses BoltOPs fused conv1d, recurrent update and gated RMSNorm."
+            )
+
+    def _prepare_boltops_decode(self, in_capture: bool = False):
+        if self._boltops_conv_buffers is None:
+            from sglang.srt.layers.attention.linear.kernels.gdn_conv_buffers import (
+                GDNConvBuffers,
+            )
+
+            conv = self.req_to_token_pool.mamba_pool.mamba_cache.conv[0]
+            self._boltops_conv_buffers = GDNConvBuffers(conv)
+        if not in_capture:
+            self._boltops_conv_buffers.prepare(
+                self.forward_metadata.mamba_cache_indices
+            )
+
+    def _sync_boltops_conv_windows(self, layer_id, conv_states, indices, *, to_parity):
+        if self._boltops_conv_buffers is not None:
+            layer_idx = self.req_to_token_pool.mamba2_layer_index(layer_id)
+            self._boltops_conv_buffers.sync(
+                layer_idx, conv_states, indices, to_parity=to_parity
+            )
+
+    def init_forward_metadata_out_graph(
+        self,
+        forward_batch: ForwardBatch,
+        in_capture: bool = False,
+    ):
+        super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
+        if self._enable_boltops_fused_decode and forward_batch.forward_mode.is_decode():
+            self._prepare_boltops_decode(in_capture=in_capture)
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         super().init_forward_metadata(forward_batch)
+        if self._enable_boltops_fused_decode and forward_batch.forward_mode.is_decode():
+            self._prepare_boltops_decode()
         if self.forward_metadata.has_mamba_track_mask:
             self.forward_metadata.mamba_track_mask_indices = (
                 forward_batch.mamba_track_mask.nonzero(as_tuple=True)[0]
@@ -488,24 +592,81 @@ class GDNAttnBackend(MambaAttnBackendBase):
         replayssm_g = layer_cache.replayssm_g
 
         assert isinstance(mixed_qkv, torch.Tensor)
-        if _use_hcu_causal_conv1d:
-            mixed_qkv = causal_conv1d_update_hcu(
-                mixed_qkv,
-                conv_states,
-                layer.conv_weights,
-                layer.bias,
-                layer.activation,
-                conv_state_indices=cache_indices,
+        norm_weight = kwargs.get("norm_weight")
+        if (
+            self._boltops_conv_buffers is not None
+            and norm_weight is not None
+            and norm_weight.shape == (128,)
+            and norm_weight.dtype == torch.bfloat16
+            and norm_weight.is_contiguous()
+            and layer.num_q_heads == layer.num_k_heads == 16
+            and layer.num_v_heads == 32
+            and layer.head_q_dim == layer.head_k_dim == layer.head_v_dim == 128
+            and layer.conv_weights.shape == (8192, 4)
+            and layer.conv_weights.is_contiguous()
+            and layer.conv_weights.dtype == mixed_qkv.dtype == torch.bfloat16
+            and layer.activation in ("silu", "swish")
+            and (
+                layer.bias is None
+                or (
+                    layer.bias.shape == (8192,)
+                    and layer.bias.dtype == torch.bfloat16
+                    and layer.bias.is_contiguous()
+                )
             )
-        else:
-            mixed_qkv = causal_conv1d_update(
-                mixed_qkv,
-                conv_states,
-                layer.conv_weights,
-                layer.bias,
-                layer.activation,
-                conv_state_indices=cache_indices,
+            and mixed_qkv.ndim == 2
+            and a.shape == b.shape == (mixed_qkv.shape[0], 32)
+            and cache_indices.shape == (mixed_qkv.shape[0],)
+            and cache_indices.dtype in (torch.int32, torch.int64)
+            and cache_indices.is_contiguous()
+            and mixed_qkv.shape[1] == 12288
+            and mixed_qkv.stride(1) == a.stride(1) == b.stride(1) == 1
+            and mixed_qkv.stride(0) % 2 == 0
+            and replayssm_d is None
+            and not self.forward_metadata.has_mamba_track_mask
+        ):
+            layer_idx = self.req_to_token_pool.mamba2_layer_index(layer.layer_id)
+            return _boltops_fused_decode(
+                mixed_qkv=mixed_qkv,
+                conv_states=self._boltops_conv_buffers.buffers[layer_idx],
+                parity_ptr=self._boltops_conv_buffers.parity,
+                conv_weight=layer.conv_weights,
+                conv_bias=layer.bias,
+                a=a,
+                b=b,
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                scale=layer.head_k_dim**-0.5,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                activation=layer.activation,
+                null_state_index=-1,
+                norm_weight=norm_weight,
+                norm_eps=kwargs["norm_eps"],
             )
+
+        if norm_weight is not None:
+            # The model passed the unsplit [Q|K|V|Z] buffer. The separate
+            # conv path may update its input, so materialize the QKV slice.
+            mixed_qkv = mixed_qkv[
+                :, : layer.q_dim + layer.k_dim + layer.v_dim
+            ].contiguous()
+            a, b = a.contiguous(), b.contiguous()
+        self._sync_boltops_conv_windows(
+            layer.layer_id, conv_states, cache_indices, to_parity=False
+        )
+        mixed_qkv = gdn_causal_conv1d_update(
+            mixed_qkv,
+            conv_states,
+            layer.conv_weights,
+            layer.bias,
+            layer.activation,
+            conv_state_indices=cache_indices,
+        )
+
+        self._sync_boltops_conv_windows(
+            layer.layer_id, conv_states, cache_indices, to_parity=True
+        )
 
         # Skip split + reshape + separate gating kernel by consuming
         # the packed mixed_qkv directly in a single fused Triton kernel.
@@ -658,30 +819,17 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     mixed_qkv_to_track
                 )
 
-            if _use_hcu_causal_conv1d:
-                mixed_qkv = causal_conv1d_fn_hcu(
-                    mixed_qkv,
-                    layer.conv_weights,
-                    layer.bias,
-                    activation=layer.activation,
-                    initial_states=conv_states_contig,
-                    has_initial_state=has_initial_states,
-                    cache_indices=state_cache_indices,
-                    query_start_loc=query_start_loc,
-                    seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
-                ).transpose(0, 1)[:seq_len]
-            else:
-                mixed_qkv = causal_conv1d_fn(
-                    mixed_qkv,
-                    layer.conv_weights,
-                    layer.bias,
-                    activation=layer.activation,
-                    conv_states=conv_states_contig,
-                    has_initial_state=has_initial_states,
-                    cache_indices=state_cache_indices,
-                    query_start_loc=query_start_loc,
-                    seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
-                ).transpose(0, 1)[:seq_len]
+            mixed_qkv = gdn_causal_conv1d_fn(
+                mixed_qkv,
+                layer.conv_weights,
+                layer.bias,
+                activation=layer.activation,
+                conv_states=conv_states_contig,
+                has_initial_state=has_initial_states,
+                cache_indices=state_cache_indices,
+                query_start_loc=query_start_loc,
+                seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+            ).transpose(0, 1)[:seq_len]
 
         actual_seq_len = mixed_qkv.shape[0]
         qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
@@ -789,6 +937,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     forward_metadata.state_checkpoint_cu_starts
                 ),
                 num_state_checkpoints=forward_metadata.num_state_checkpoints,
+                requires_intermediate_ssm=(
+                    forward_metadata.has_mamba_track_mask
+                    and forward_metadata.track_ssm_h_src is not None
+                    and forward_metadata.track_ssm_h_src.numel() > 0
+                ),
                 state_checkpoint_every_n_tokens=(
                     forward_metadata.state_checkpoint_every_n_tokens
                 ),
@@ -810,6 +963,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 self._track_mamba_state_extend(
                     forward_batch, h, ssm_states, forward_metadata
                 )
+
+            # Prefill writes the canonical state. Seed both
+            # windows so a new/reused slot can join either decode parity.
+            self._sync_boltops_conv_windows(
+                layer.layer_id, conv_states, cache_indices, to_parity=True
+            )
 
         return core_attn_out
 

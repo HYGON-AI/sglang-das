@@ -4,7 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.utils import get_bool_env_var, is_hip
+from sglang.srt.environ import envs
+from sglang.srt.utils import get_bool_env_var, is_gfx946, is_hip
 
 _is_hip = is_hip()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
@@ -280,6 +281,22 @@ def fused_qkvzba_split_reshape_cat_contiguous(
         b: [num_v_heads]
         a: [num_v_heads]
     """
+    if is_gfx946() and (
+        envs.SGLANG_USE_BOLTOPS_GDN.get()
+        or envs.SGLANG_USE_BOLTOPS_GDN_QKVZBA_SPLIT.get()
+    ):
+        from boltops.fla.gdn import (
+            fused_qkvzba_split_reshape_cat_contiguous as _boltops_qkvzba_split,
+        )
+
+        return _boltops_qkvzba_split(
+            mixed_qkvz,
+            mixed_ba,
+            num_heads_qk,
+            num_heads_v,
+            head_qk,
+            head_v,
+        )
     batch, seq_len = mixed_qkvz.shape[0], 1
     qkv_dim_t = num_heads_qk * head_qk * 2 + num_heads_v * head_v
     mixed_qkv = torch.empty(

@@ -14,10 +14,19 @@
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
-from sglang.srt.utils import is_cpu, is_npu, is_xpu
+from sglang.srt.utils import (
+    get_bool_env_var,
+    is_cpu,
+    is_gfx946,
+    is_npu,
+    is_xpu,
+)
+
+_use_boltops_gdn = envs.SGLANG_USE_BOLTOPS_GDN.get() and is_gfx946()
 
 if not is_cpu():
     from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
@@ -27,9 +36,14 @@ if not is_cpu():
     from sglang.kernels.ops.attention.fla.fused_recurrent_linear_replayssm import (
         fused_recurrent_gdn_replayssm_decode,
     )
-    from sglang.kernels.ops.attention.fla.fused_sigmoid_gating_recurrent import (
-        fused_sigmoid_gating_delta_rule_update,
-    )
+    if _use_boltops_gdn:
+        from boltops.fla.gdn import (
+            sglang_fused_sigmoid_gating_delta_rule_update as fused_sigmoid_gating_delta_rule_update,
+        )
+    else:
+        from sglang.kernels.ops.attention.fla.fused_sigmoid_gating_recurrent import (
+            fused_sigmoid_gating_delta_rule_update,
+        )
 
 if is_npu():
     from sgl_kernel_npu.fla.chunk import chunk_gated_delta_rule_npu
@@ -51,7 +65,6 @@ elif is_xpu():
         fused_sigmoid_gating_delta_rule_update,
     )
 
-from sglang.srt.utils import get_bool_env_var
 _use_decode_aiter_linear_attn = get_bool_env_var("SGLANG_USE_AITER_LINEAR_ATTN")
 
 class TritonGDNKernel(LinearAttnKernelBase):
@@ -233,7 +246,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
         retrieve_parent_token: torch.Tensor,
         **kwargs,
     ) -> torch.Tensor:
-        if not _use_decode_aiter_linear_attn:
+        if _use_boltops_gdn or not _use_decode_aiter_linear_attn:
             return fused_sigmoid_gating_delta_rule_update(
                 A_log=A_log,
                 dt_bias=dt_bias,
@@ -257,7 +270,10 @@ class TritonGDNKernel(LinearAttnKernelBase):
                 retrieve_parent_token=retrieve_parent_token,
             )
         else:
-            from aiter.ops.triton.fla.fused_sigmoid_gating_recurrent import fused_sigmoid_gating_delta_rule_update as aiter_fused_sigmoid_gating_delta_rule_update
+            from aiter.ops.triton.fla.fused_sigmoid_gating_recurrent import (
+                fused_sigmoid_gating_delta_rule_update as aiter_fused_sigmoid_gating_delta_rule_update,
+            )
+
             return aiter_fused_sigmoid_gating_delta_rule_update(
                 A_log=A_log,
                 dt_bias=dt_bias,
