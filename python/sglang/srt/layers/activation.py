@@ -42,6 +42,7 @@ from sglang.srt.utils import (
     get_bool_env_var,
     is_cpu,
     is_cuda,
+    is_gfx946,
     is_hcu,
     is_hip,
     is_musa,
@@ -60,6 +61,9 @@ _is_hip = is_hip()
 _is_xpu = is_xpu()
 _is_hcu = is_hcu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip and not _is_hcu
+_use_hcu_aiter_silu_mul = (
+    envs.SGLANG_OPT_USE_AITER_SILU_MUL.get() and is_gfx946()
+)
 
 if _is_cuda:
     from sgl_kernel import gelu_and_mul as _sgl_gelu_and_mul
@@ -123,7 +127,7 @@ elif _is_musa:
         return torch.empty(output_shape, dtype=x.dtype, device=x.device)
 
 
-if _use_aiter:
+if _use_aiter or _use_hcu_aiter_silu_mul:
     from aiter import silu_and_mul as _aiter_silu_and_mul
 
 if is_npu():
@@ -148,6 +152,15 @@ class SiluAndMul(BaseFusedOp):
         return F.silu(x[..., :d]) * x[..., d:]
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            _use_hcu_aiter_silu_mul
+            and x.dtype == torch.bfloat16
+            and x.shape[-1] == 24576
+            and x.numel() > 0
+            and x.is_contiguous()
+        ):
+            return self.forward_aiter(x)
+
         d = x.shape[-1] // 2
         output_shape = x.shape[:-1] + (d,)
         out = torch.empty(output_shape, dtype=x.dtype, device=x.device)

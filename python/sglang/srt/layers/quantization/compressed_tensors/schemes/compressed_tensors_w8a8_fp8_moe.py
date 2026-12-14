@@ -21,6 +21,7 @@ import torch
 from compressed_tensors.quantization import QuantizationStrategy
 
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz, scaled_fp8_quant
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
     FlashInferTrtllmFp8MoeQuantInfo,
@@ -43,7 +44,13 @@ from sglang.srt.layers.quantization.utils import (
 )
 from sglang.srt.runtime_context import get_flags, get_parallel
 from sglang.srt.server_args import get_global_server_args
-from sglang.srt.utils import get_bool_env_var, is_hcu, is_hip, set_weight_attrs
+from sglang.srt.utils import (
+    get_bool_env_var,
+    is_gfx946,
+    is_hcu,
+    is_hip,
+    set_weight_attrs,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
@@ -523,6 +530,18 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
             build_hcu_w8a8_mega_moe_experts_weights(layer)
             return
 
+        force_triton = envs.SGLANG_FORCE_AITER_MOE_TRITON.get()
+        if (
+            (force_triton or envs.SGLANG_FORCE_AITER_MOE_C.get())
+            and self.weight_quant.strategy == QuantizationStrategy.CHANNEL
+            and get_moe_runner_backend().is_aiter()
+            and get_moe_a2a_backend().is_none()
+            and is_gfx946(layer.w13_weight.device)
+        ):
+            # BoltOps Triton consumes checkpoint order. MoE-C packs it in the runner.
+            layer._hcu_aiter_fp8_force_triton = force_triton
+            return
+
         if (
             self.weight_quant.strategy == QuantizationStrategy.CHANNEL
             and _should_use_aiter_runner()
@@ -800,6 +819,7 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                 # matching no-shuffle ASM config instead of a shuffled one.
                 w8a8_no_shuffle=_is_hcu
                 and getattr(layer, "_hcu_aiter_fp8_noshuffle", False),
+                force_triton=getattr(layer, "_hcu_aiter_fp8_force_triton", False),
             )
             return self.runner.run(dispatch_output, quant_info)
         elif self.weight_quant.strategy == QuantizationStrategy.BLOCK:
