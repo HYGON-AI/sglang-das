@@ -75,6 +75,7 @@ from sglang.srt.layers.attention.dsv4.indexer import C4Indexer
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
     AuxHiddenStatePacker,
+    CPShardedAuxHiddenStates,
     pack_aux_hidden_states,
 )
 from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
@@ -5036,16 +5037,37 @@ class DeepseekV4Model(nn.Module):
                 hidden_states, self.cp_size, forward_batch, stream
             )
             if capture_dspark:
-                pd_aux_hidden = (
-                    [
+                total = getattr(self, "_dspark_cp_aux_tokens", None)
+                defer_cp_aux = (
+                    _is_hcu
+                    and self.pp_group.world_size == 1
+                    and tail is None
+                    and total is not None
+                    and isinstance(pd_aux_hidden, torch.Tensor)
+                    and pd_aux_hidden.ndim == 2
+                    and pd_aux_hidden.is_contiguous()
+                    and 0 < total <= pd_aux_hidden.shape[0] * self.cp_size
+                    and is_dsa_prefill_cp_round_robin_split()
+                    and getattr(full_cp_metadata, "gather_index", None) is None
+                    and not torch.cuda.is_current_stream_capturing()
+                    and pd_aux_hidden.numel()
+                    * self.cp_size
+                    * pd_aux_hidden.element_size()
+                    >= 512 * 1024 * 1024
+                )
+                if defer_cp_aux:
+                    pd_aux_hidden = CPShardedAuxHiddenStates(
+                        pd_aux_hidden, self.cp_size, total, get_parallel().attn_cp_group
+                    )
+                elif isinstance(pd_aux_hidden, list):
+                    pd_aux_hidden = [
                         gather_output(aux, self.cp_size, forward_batch, stream)
                         for aux in pd_aux_hidden
                     ]
-                    if isinstance(pd_aux_hidden, list)
-                    else gather_output(
+                else:
+                    pd_aux_hidden = gather_output(
                         pd_aux_hidden, self.cp_size, forward_batch, stream
                     )
-                )
             forward_batch.attn_cp_metadata = full_cp_metadata
 
         if tail is not None and not capture_dspark:
@@ -5686,6 +5708,15 @@ class DeepseekV4ForCausalLM(nn.Module):
             )
         return self.model.get_input_embeddings()
 
+    @contextmanager
+    def defer_dspark_cp_aux(self, total_tokens: int):
+        previous = getattr(self.model, "_dspark_cp_aux_tokens", None)
+        self.model._dspark_cp_aux_tokens = total_tokens
+        try:
+            yield
+        finally:
+            self.model._dspark_cp_aux_tokens = previous
+
     def set_dspark_layers_to_capture(self, layer_ids: List[int]) -> None:
         if self.model is None:
             raise AttributeError(
@@ -5844,6 +5875,7 @@ class DeepseekV4ForCausalLM(nn.Module):
         """
         aux_hidden_states = None
         pd_aux_hidden_states = None
+        captured_aux_hidden_states = None
         capture_aux_hidden_states = (
             self.capture_aux_hidden_states and not forward_batch.encoder_swa_replay
         )
@@ -5853,11 +5885,9 @@ class DeepseekV4ForCausalLM(nn.Module):
         )
         if has_pd_hidden_capture:
             hidden_states, pd_aux_hidden_states = hidden_states
-            if capture_aux_hidden_states:
-                aux_hidden_states = pack_aux_hidden_states(pd_aux_hidden_states)
+            captured_aux_hidden_states = pd_aux_hidden_states
         elif capture_aux_hidden_states:
             hidden_states, captured_aux_hidden_states = hidden_states
-            aux_hidden_states = pack_aux_hidden_states(captured_aux_hidden_states)
             # Eager/static forward-batch wrappers can preserve the global
             # DSpark capture plan while omitting the per-request PD marker.
             # A PD prefill target still has to expose those captured layers to
@@ -5865,6 +5895,10 @@ class DeepseekV4ForCausalLM(nn.Module):
             # capture mode to retain them.
             if self.model.dspark_layers_to_capture is not None:
                 pd_aux_hidden_states = captured_aux_hidden_states
+        if capture_aux_hidden_states and not isinstance(
+            captured_aux_hidden_states, CPShardedAuxHiddenStates
+        ):
+            aux_hidden_states = pack_aux_hidden_states(captured_aux_hidden_states)
         hidden_states, pre_hc_head = hidden_states
 
         logits_metadata = forward_batch
@@ -5927,7 +5961,10 @@ class DeepseekV4ForCausalLM(nn.Module):
                     else tail.token_indices
                 )
             )
-        if pd_aux_hidden_states is not None and (
+        if isinstance(pd_aux_hidden_states, CPShardedAuxHiddenStates):
+            output.hidden_states = None
+            output.cp_aux_hidden_states = pd_aux_hidden_states
+        elif pd_aux_hidden_states is not None and (
             has_pd_hidden_capture or self.model.dspark_layers_to_capture is not None
         ):
             packed_pd_aux_hidden = pack_aux_hidden_states(pd_aux_hidden_states)

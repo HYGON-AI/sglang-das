@@ -8,6 +8,7 @@ import torch
 
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
+from sglang.srt.layers.aux_hidden_states import CPShardedAuxHiddenStates
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
 from sglang.srt.layers.moe.utils import (
@@ -1012,17 +1013,36 @@ class DSparkWorkerV2(BaseSpecWorker):
                 capture_hidden_mode=CaptureHiddenMode.FULL,
             )
 
-        batch_output = self.target_worker.forward_batch_generation(
-            batch,
-            pp_proxy_tensors=pp_proxy_tensors,
-            capture_hidden_mode=CaptureHiddenMode.FULL,
-            return_kv_loc_plan=True,
-        )
+        defer_cp_aux = None
+        if (
+            _is_hcu
+            and self._is_pd_prefill
+            and self._draft_is_moe
+            and self.ps.pp_size == 1
+            and not self._target_hidden_projection_enabled
+            and batch.extend_lens is not None
+        ):
+            defer_cp_aux = getattr(
+                self.target_worker.model_runner.model, "defer_dspark_cp_aux", None
+            )
+        with (
+            defer_cp_aux(sum(batch.extend_lens))
+            if defer_cp_aux is not None
+            else nullcontext()
+        ):
+            batch_output = self.target_worker.forward_batch_generation(
+                batch,
+                pp_proxy_tensors=pp_proxy_tensors,
+                capture_hidden_mode=CaptureHiddenMode.FULL,
+                return_kv_loc_plan=True,
+            )
         logits_output = batch_output.logits_output
         output_pp_proxy_tensors = batch_output.pp_hidden_states_proxy_tensors
         target_hidden = (
             logits_output.hidden_states if logits_output is not None else None
         )
+        if logits_output is not None and logits_output.cp_aux_hidden_states is not None:
+            target_hidden = logits_output.cp_aux_hidden_states
         if target_hidden is None and output_pp_proxy_tensors is not None:
             target_hidden = output_pp_proxy_tensors.tensors.get(
                 "dspark_aux_hidden_states"
@@ -1039,8 +1059,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                 "DSpark requires target aux hidden capture for prefill, but got None. "
                 "Make sure the target model has DFlash layers-to-capture configured."
             )
-        has_local_target_hidden = (
-            target_hidden is not None and target_hidden.numel() > 0
+        deferred_cp_aux = isinstance(target_hidden, CPShardedAuxHiddenStates)
+        has_local_target_hidden = target_hidden is not None and (
+            deferred_cp_aux or target_hidden.numel() > 0
         )
 
         if batch.extend_lens is None or batch.prefix_lens is None:
@@ -1128,14 +1149,20 @@ class DSparkWorkerV2(BaseSpecWorker):
         if not hcu_pp_context:
             if not has_local_target_hidden:
                 raise RuntimeError("DSpark prefill requires target hidden states.")
-            self._kv_injector.inject_target_hidden(
-                target_hidden=target_hidden,
-                cache_loc=cache_loc,
-                positions=positions,
-                state_slot=state_slot,
-                final_pos=final_pos,
-                target_hidden_is_projected=target_hidden_is_projected,
-            )
+            if deferred_cp_aux:
+                assert token_indices is None and not target_hidden_is_projected
+                self._inject_cp_aux_hidden(
+                    target_hidden, cache_loc, positions, state_slot, final_pos
+                )
+            else:
+                self._kv_injector.inject_target_hidden(
+                    target_hidden=target_hidden,
+                    cache_loc=cache_loc,
+                    positions=positions,
+                    state_slot=state_slot,
+                    final_pos=final_pos,
+                    target_hidden_is_projected=target_hidden_is_projected,
+                )
         elif self._use_full_projection_prefill:
             if not has_local_target_hidden or output_pp_proxy_tensors is not None:
                 raise RuntimeError(
@@ -1201,6 +1228,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         if logits_output is not None:
             logits_output.hidden_states = None
+            logits_output.cp_aux_hidden_states = None
             logits_output.hidden_states_token_indices = None
 
         if next_token_ids is not None:
@@ -1209,6 +1237,33 @@ class DSparkWorkerV2(BaseSpecWorker):
                 new_seq_lens=batch.seq_lens,
             )
         return batch_output
+
+    def _inject_cp_aux_hidden(
+        self, target_hidden, cache_loc, positions, state_slot, final_pos
+    ) -> None:
+        from sglang.srt.layers.utils.hcu_cp_utils import iter_cp_aux_hidden_chunks
+
+        assert target_hidden.total_tokens == positions.shape[0]
+        if not getattr(self, "_cp_aux_stream_audited", False):
+            self._cp_aux_stream_audited = True
+            logger.info(
+                "DSpark CP aux streaming: rows=%d, full_gather=%.2f MiB; "
+                "bounded buffers <=128 MiB; preserving every token",
+                target_hidden.total_tokens,
+                target_hidden.local_hidden.numel()
+                * target_hidden.cp_size
+                * target_hidden.local_hidden.element_size()
+                / 2**20,
+            )
+        for start, hidden_chunk in iter_cp_aux_hidden_chunks(target_hidden):
+            end = start + hidden_chunk.shape[0]
+            self._kv_injector.inject_target_hidden(
+                target_hidden=hidden_chunk,
+                cache_loc=cache_loc[start:end],
+                positions=positions[start:end],
+                state_slot=state_slot[start:end] if state_slot is not None else None,
+                final_pos=final_pos[start:end] if final_pos is not None else None,
+            )
 
     def _forward_idle_prefill(
         self,
