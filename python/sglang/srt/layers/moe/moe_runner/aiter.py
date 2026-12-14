@@ -153,6 +153,7 @@ class AiterMoeQuantInfo(MoeQuantInfo):
     use_fp8_w8a8: bool = False
     w8a8_no_shuffle: bool = False
     fused_moe_kwargs: Optional[dict[str, Any]] = None
+    force_triton: bool = False
 
 
 def _prepare_aiter_w8a8_weights(layer: torch.nn.Module) -> None:
@@ -424,6 +425,8 @@ class AiterRunnerCore(MoeRunnerCore):
         )
         top_k = runner_input.topk_ids.shape[-1]
         force_moe_c = envs.SGLANG_FORCE_AITER_MOE_C.get()
+        force_triton = quant_info.force_triton
+        use_asm_no_shuffle = quant_info.w8a8_no_shuffle and not force_triton
         cache_key = (
             runner_input.hidden_states.shape[0],
             w1_shape[0],
@@ -438,7 +441,8 @@ class AiterRunnerCore(MoeRunnerCore):
             self.config.is_gated,
             runner_input.uses_local_expert_ids,
             force_moe_c,
-            quant_info.w8a8_no_shuffle,
+            force_triton,
+            use_asm_no_shuffle,
             self.config.is_minimax_m3,
             layout.signature if layout is not None else None,
         )
@@ -454,7 +458,14 @@ class AiterRunnerCore(MoeRunnerCore):
             K=w1_shape[2],
             top_k=top_k,
             block_size=block_size,
-            dtype=runner_input.hidden_states.dtype,
+            dtype=(
+                runner_input.output_dtype
+                if force_triton
+                and quant_info.use_fp8_w8a8
+                and runner_input.a1_scale is not None
+                and runner_input.output_dtype is not None
+                else runner_input.hidden_states.dtype
+            ),
             quant_type=quant_type,
             activation=self.config.activation,
             gated=self.config.is_gated,
@@ -463,15 +474,17 @@ class AiterRunnerCore(MoeRunnerCore):
             config_kwargs["spec_sol_type"] = layout.signature[0]
             if layout.signature[0] == MoeSolutionType.ASM:
                 config_kwargs["use_shuffle"] = 1
-        if force_moe_c:
+        if force_triton:
+            config_kwargs["spec_sol_type"] = MoeSolutionType.TRITON
+        elif force_moe_c:
             config_kwargs["spec_sol_type"] = MoeSolutionType.MOE_C
-        if quant_info.w8a8_no_shuffle:
+        if use_asm_no_shuffle:
             # Match the scheme's probe: no-shuffle ASM, not a default
             # shuffled MoE-C config for the same dimensions.
             config_kwargs["spec_sol_type"] = MoeSolutionType.ASM
             config_kwargs["use_shuffle"] = 0
         status, moe_config = get_aiter_moe_config(**config_kwargs)
-        if quant_info.w8a8_no_shuffle and status:
+        if use_asm_no_shuffle and status:
             status = (
                 moe_config.solution_type == MoeSolutionType.ASM
                 and not moe_config.need_shuffle
@@ -1097,6 +1110,33 @@ def pre_permute_standard_to_aiter(
     hidden_states = dispatch_output.hidden_states
     topk_weights, topk_ids, _ = dispatch_output.topk_output
     topk_weights = topk_weights.to(torch.float32)
+
+    pre_quant = (
+        dispatch_output.hidden_states_pre_quant if quant_info.force_triton else None
+    )
+    if (
+        pre_quant is not None
+        and quant_info.use_fp8_w8a8
+        and quant_info.quant_type == AiterQuantType.PER_TOKEN
+        and not runner_config.apply_router_weight_on_input
+    ):
+        q, scale = pre_quant
+        if (
+            q.dtype == torch.float8_e4m3fn
+            and q.shape == hidden_states.shape
+            and q.is_contiguous()
+            and scale.shape == (q.shape[0], 1)
+            and scale.dtype == torch.float32
+            and scale.is_contiguous()
+        ):
+            return AiterRunnerInput(
+                hidden_states=q,
+                topk_ids=topk_ids.to(torch.int32),
+                topk_weights=topk_weights,
+                quant_type=quant_info.quant_type,
+                a1_scale=scale,
+                output_dtype=hidden_states.dtype,
+            )
 
     if runner_config.apply_router_weight_on_input and not quant_info.doweight_stage1:
         # Pre-scale at the Python level for kernels that don't honor doweight_stage1.

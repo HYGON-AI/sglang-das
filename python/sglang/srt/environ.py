@@ -841,6 +841,7 @@ class Envs:
     # Pin the AITER MoE to the moe_c backend instead of the tuned-config
     # priority order (asm > moe_c > triton). Default keeps autodetection.
     SGLANG_FORCE_AITER_MOE_C = EnvBool(False)
+    SGLANG_FORCE_AITER_MOE_TRITON = EnvBool(False)
     # Fold `silu(gate) * up` into the triton MoE up-GEMM epilogue. W13 rows are
     # permuted in place at load so gate/up land in adjacent columns of the same
     # output tile, which removes intermediate_cache1 and the standalone
@@ -858,6 +859,8 @@ class Envs:
     # skips the explicit pad. Currently only takes effect on the
     # post_attention_layernorm path with aiter backend and TP=1.
     SGLANG_AITER_FUSE_RMSNORM_PAD = EnvBool(False)
+    SGLANG_SHB_AITER_ADD_RMSNORM = EnvBool(False)
+    SGLANG_SHB_TRITON_GEMMA_RMSNORM = EnvBool(False)
     # Physical layout for MHA KV cache. "nhd" (default) keeps the existing
     # (size, head_num, head_dim) per-token storage that
     # `aiter.mha.mha_batch_prefill_func`/`unified_attention` consume directly.

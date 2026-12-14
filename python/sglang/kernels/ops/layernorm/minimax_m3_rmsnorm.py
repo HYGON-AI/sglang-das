@@ -146,3 +146,29 @@ def gemma_fused_add_rmsnorm(
         num_warps=_num_warps(block_n),
     )
     return out.reshape(orig_shape), res_out.reshape(orig_shape)
+
+
+def gemma_fused_add_rmsnorm_inplace(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Use the FP32-sum kernel in place for contiguous 2048-wide SHB inputs."""
+    rows, width = x.shape
+    _gemma_fused_add_rmsnorm_kernel[(rows,)](
+        x,
+        residual,
+        weight,
+        x,
+        residual,
+        width,
+        x.stride(0),
+        x.stride(1),
+        residual.stride(0),
+        residual.stride(1),
+        eps,
+        BLOCK_N=width,
+        num_warps=4,
+    )
+    return x, residual

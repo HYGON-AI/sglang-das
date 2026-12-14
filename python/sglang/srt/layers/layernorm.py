@@ -43,6 +43,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_flashinfer_available,
+    is_gfx946,
     is_hcu,
     is_hip,
     is_musa,
@@ -60,6 +61,21 @@ _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_xpu = is_xpu()
 _is_hcu = is_hcu()
+_use_shb_aiter_add_rmsnorm = (
+    envs.SGLANG_SHB_AITER_ADD_RMSNORM.get() and is_gfx946()
+)
+if _use_shb_aiter_add_rmsnorm:
+    from aiter import add_rmsnorm as _aiter_gemma_add_rmsnorm
+    from aiter import rmsnorm2d_fwd_with_add as _aiter_add_rmsnorm
+
+_use_shb_triton_gemma_rmsnorm = (
+    envs.SGLANG_SHB_TRITON_GEMMA_RMSNORM.get() and is_gfx946()
+)
+if _use_shb_triton_gemma_rmsnorm:
+    from sglang.kernels.ops.layernorm.minimax_m3_rmsnorm import (
+        gemma_fused_add_rmsnorm_inplace as shb_gemma_fused_add_rmsnorm,
+    )
+
 _use_hcu_lightop_gemma_rmsnorm = _is_hcu and get_bool_env_var(
     "SGLANG_USE_LIGHTOP_GEMMA_RMSNORM"
 )
@@ -203,6 +219,47 @@ def _fused_add_rms_norm_arity(op) -> Optional[int]:
     if any(parameter.kind == parameter.VAR_POSITIONAL for parameter in parameters):
         return None
     return len(positional) if len(positional) in (4, 6) else None
+
+
+def _try_shb_aiter_add_rmsnorm(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    post_residual_addition: Optional[torch.Tensor],
+    *,
+    gemma_norm: bool,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    width = 2048 if gemma_norm else 4096
+    if (
+        x.ndim != 2
+        or x.shape[0] == 0
+        or x.shape[1] != width
+        or residual.shape != x.shape
+        or weight.shape != (width,)
+        or not (x.dtype == residual.dtype == weight.dtype == torch.bfloat16)
+        or not (
+            x.is_contiguous() and residual.is_contiguous() and weight.is_contiguous()
+        )
+        or not is_gfx946(x.device)
+    ):
+        return None
+
+    if post_residual_addition is not None:
+        if post_residual_addition.dtype != x.dtype:
+            return None
+        residual = residual + post_residual_addition
+        if residual.shape != x.shape:
+            return None
+
+    # The gfx946 CK fast path uses distinct input and output buffers.
+    out = torch.empty_like(x)
+    residual_out = torch.empty_like(x)
+    if gemma_norm:
+        _aiter_gemma_add_rmsnorm(out, x, residual, residual_out, weight, eps, True)
+    else:
+        _aiter_add_rmsnorm(out, x, residual, residual_out, weight, eps)
+    return out, residual_out
 
 
 def _call_vllm_fused_add_rms_norm(
@@ -826,6 +883,26 @@ class RMSNorm(BaseFusedOp):
                 self.variance_epsilon,
             )
 
+        if (
+            _use_shb_aiter_add_rmsnorm
+            and residual is not None
+            and self.has_weight
+            and self.variance_size_override is None
+            and not self.cast_x_before_out_mul
+            and not self.fp32_residual
+            and self.override_orig_dtype is None
+        ):
+            result = _try_shb_aiter_add_rmsnorm(
+                x,
+                residual,
+                self.weight.data,
+                self.variance_epsilon,
+                post_residual_addition,
+                gemma_norm=False,
+            )
+            if result is not None:
+                return result
+
         if not x.is_contiguous():
             x = x.contiguous()
 
@@ -1164,6 +1241,9 @@ class GemmaRMSNorm(BaseFusedOp):
         self.register_buffer(
             "gemma_weight", torch.ones_like(self.weight), persistent=False
         )
+        self._use_shb_triton_gemma_rmsnorm = (
+            _use_shb_triton_gemma_rmsnorm and hidden_size == 2048
+        )
         # (Chen-0210) Gemma weight = standard_weight + 1. Precompute once.
         # If TRTLLM allreduce fusion ever provides gemma-style norm
         # natively, this can be removed.
@@ -1231,6 +1311,22 @@ class GemmaRMSNorm(BaseFusedOp):
         residual: Optional[torch.Tensor] = None,
         post_residual_addition: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        if (
+            _use_shb_aiter_add_rmsnorm
+            and residual is not None
+            and not is_batch_invariant_mode_enabled()
+        ):
+            result = _try_shb_aiter_add_rmsnorm(
+                x,
+                residual,
+                self.weight.data,
+                self.variance_epsilon,
+                post_residual_addition,
+                gemma_norm=True,
+            )
+            if result is not None:
+                return result
+
         if _use_aiter and _has_rocm_triton_gemma_rms_norm:
             if residual is not None:
                 if post_residual_addition is not None:
@@ -1246,6 +1342,17 @@ class GemmaRMSNorm(BaseFusedOp):
             if residual is not None:
                 if post_residual_addition is not None:
                     residual = residual + post_residual_addition
+                if (
+                    self._use_shb_triton_gemma_rmsnorm
+                    and x.ndim == 2
+                    and 0 < x.shape[0] <= 16
+                    and x.dtype == residual.dtype == self.weight.dtype == torch.bfloat16
+                    and x.shape == residual.shape
+                    and residual.is_contiguous()
+                ):
+                    return shb_gemma_fused_add_rmsnorm(
+                        x, residual, self.weight.data, self.variance_epsilon
+                    )
                 return gemma_fused_add_rmsnorm_hcu(
                     x, residual, self.weight.data, self.variance_epsilon
                 )
@@ -1357,6 +1464,23 @@ class GemmaRMSNorm(BaseFusedOp):
             self.gemma_weight,
             use_attn_tp_group=use_attn_tp_group,
         )
+
+    def forward_with_fp8_quant(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        post_residual_addition: Optional[torch.Tensor] = None,
+    ):
+        from sglang.kernels.ops.quantization.fp8_quantize import (
+            fused_add_rmsnorm_fp8,
+        )
+
+        if post_residual_addition is not None:
+            residual = residual + post_residual_addition
+        q, scale = fused_add_rmsnorm_fp8(
+            x, residual, self.weight.data, self.variance_epsilon, weight_bias=1.0
+        )
+        return (q, scale, x.dtype), residual
 
     def forward_with_lightop_fp8_quant(
         self,

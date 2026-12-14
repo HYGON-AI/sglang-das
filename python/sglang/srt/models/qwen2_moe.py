@@ -94,6 +94,9 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    is_in_tc_piecewise_cuda_graph,
+)
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.utils import (
@@ -102,6 +105,7 @@ from sglang.srt.utils import (
     get_bool_env_var,
     is_cpu,
     is_cuda,
+    is_gfx946,
     is_hip,
     is_npu,
     make_layers,
@@ -214,6 +218,7 @@ class Qwen2MoeMLP(nn.Module):
         # fused path replaces act_fn + the down_proj input quantization with a
         # single kernel and hands down_proj a prequantized (fp4, scale) tuple.
         self._enable_silu_fp4_quant_fusion = False
+        self._shb_silu_fp8 = None
         self._masked_m_cache: dict = {}
         # Lazily derived after weight load (input_scale_inv does not exist yet
         # at construction time); the fused kernel requires a 1-D global scale.
@@ -253,12 +258,17 @@ class Qwen2MoeMLP(nn.Module):
         if self._enable_silu_fp4_quant_fusion and not isinstance(gate_up, tuple):
             x, _ = self.down_proj(self._silu_fp4_quant_fused(gate_up))
             return x
+        if self._shb_silu_fp8 is not None and gate_up.dtype == torch.bfloat16:
+            q, scale = self._shb_silu_fp8(gate_up, fp8type=0)
+            x, _ = self.down_proj((q, scale, gate_up.dtype))
+            return x
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 
 
 class Qwen2MoeSparseMoeBlock(nn.Module):
+
     def __init__(
         self,
         layer_id: int,
@@ -269,6 +279,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         is_nextn: bool = False,
         support_shared_expert_fusion: bool = False,
         enable_cuda_shared_expert_fusion: bool = False,
+        shb_fp8_prep: Optional[set[str]] = None,
     ):
         super().__init__()
         self.tp_size = get_parallel().tp_size
@@ -399,6 +410,38 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         else:
             self.shared_expert = None
 
+        self._shb_moe_input_quant = None
+        if (
+            shb_fp8_prep
+            and is_gfx946()
+            and self.shared_expert is not None
+            and self.tp_size == 1
+            and get_parallel().moe_ep_size == 1
+            and get_moe_a2a_backend().is_none()
+        ):
+            gate_up = self.shared_expert.gate_up_proj
+            down = self.shared_expert.down_proj
+            if (
+                "moe-quant-once" in shb_fp8_prep
+                and config.hidden_size == 2048
+                and getattr(
+                    getattr(gate_up, "scheme", None), "channel_fp8_backend", None
+                )
+                == "torch"
+            ):
+                from lightop.quant.fp8 import per_token_quant_fp8
+
+                self._shb_moe_input_quant = per_token_quant_fp8
+            if (
+                "shared-silu" in shb_fp8_prep
+                and config.shared_expert_intermediate_size == 512
+                and getattr(getattr(down, "scheme", None), "channel_fp8_backend", None)
+                == "torch"
+            ):
+                from lightop.activation import fuse_silu_mul_fp8_quant
+
+                self.shared_expert._shb_silu_fp8 = fuse_silu_mul_fp8_quant
+
         if get_moe_a2a_backend().is_deepep() or get_moe_a2a_backend().is_mori():
             # TODO: we will support tp < ep in the future
             self.ep_size = get_parallel().moe_ep_size
@@ -514,11 +557,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         )
 
     def _forward_shared_experts(
-        self, hidden_states: torch.Tensor, apply_gate: bool = True
+        self, hidden_states: torch.Tensor, apply_gate: bool = True, pre_quant_input=None
     ):
         shared_output = None
         if self.shared_expert is not None:
-            shared_output = self.shared_expert(hidden_states)
+            shared_input = hidden_states if pre_quant_input is None else pre_quant_input
+            shared_output = self.shared_expert(shared_input)
             if self.shared_expert_gate is not None and apply_gate:
                 if use_intel_amx_backend(self.shared_expert_gate):
                     shared_output = torch.ops.sgl_kernel.fused_linear_sigmoid_mul(
@@ -604,7 +648,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
 
         return final_hidden_states
 
-    def _forward_router_experts(self, hidden_states: torch.Tensor):
+    def _forward_router_experts(
+        self, hidden_states: torch.Tensor, pre_quant_input=None
+    ):
         # router_logits: (num_tokens, n_experts)
         router_logits, _ = self.gate(hidden_states)
         topk_output = self.topk(hidden_states, router_logits)
@@ -612,18 +658,25 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             topk_output
         ):
             topk_output = self._append_shared_to_topk_output(topk_output, hidden_states)
+        if pre_quant_input is not None:
+            return self.experts(
+                hidden_states, topk_output, pre_quant_input=pre_quant_input
+            )
         return self.experts(hidden_states, topk_output)
 
     def forward_normal_dual_stream(
         self,
         hidden_states: torch.Tensor,
         use_fused_gate: bool = False,
+        pre_quant_input=None,
     ) -> torch.Tensor:
         current_stream = torch.cuda.current_stream()
         self.alt_stream.wait_stream(current_stream)
         shared_output = (
             self._forward_shared_experts(
-                hidden_states.clone(), apply_gate=not use_fused_gate
+                hidden_states if pre_quant_input is not None else hidden_states.clone(),
+                apply_gate=not use_fused_gate,
+                pre_quant_input=pre_quant_input,
             )
             if self.shared_expert is not None
             else None
@@ -646,7 +699,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         # ===== END TO BE REFACTORED ====
 
         with torch.cuda.stream(self.alt_stream):
-            router_output = self._forward_router_experts(hidden_states)
+            router_output = self._forward_router_experts(hidden_states, pre_quant_input)
 
         current_stream.wait_stream(self.alt_stream)
 
@@ -670,6 +723,20 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         # Decided once in __init__ (also drives the experts' inplace=False there)
         use_fused_gate = self.use_fused_gate
 
+        # Quantization is shared by the two GEMM1 consumers. Routing and the
+        # shared sigmoid gate still read the original BF16 activation.
+        pre_quant_input = None
+        if (
+            self._shb_moe_input_quant is not None
+            and getattr(self.experts, "_hcu_aiter_fp8_force_triton", False)
+            and 0 < hidden_states.shape[0] <= 64
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and not is_in_tc_piecewise_cuda_graph()
+            and not self.experts.moe_runner_config.apply_router_weight_on_input
+        ):
+            pre_quant_input = self._shb_moe_input_quant(hidden_states)
+
         if hidden_states.shape[0] == 0:
             # M=0 guard for idle DP ranks: skip shared_experts and gate
             # (which crash on empty tensors in FP4 GEMM), but still call
@@ -683,13 +750,19 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and not torch.compiler.is_compiling()
         ):
             final_hidden_states, shared_output = self.forward_normal_dual_stream(
-                hidden_states, use_fused_gate=use_fused_gate
+                hidden_states,
+                use_fused_gate=use_fused_gate,
+                pre_quant_input=pre_quant_input,
             )
         else:
             shared_output = self._forward_shared_experts(
-                hidden_states, apply_gate=not use_fused_gate
+                hidden_states,
+                apply_gate=not use_fused_gate,
+                pre_quant_input=pre_quant_input,
             )
-            final_hidden_states = self._forward_router_experts(hidden_states)
+            final_hidden_states = self._forward_router_experts(
+                hidden_states, pre_quant_input
+            )
 
         if shared_output is not None:
             if use_fused_gate:

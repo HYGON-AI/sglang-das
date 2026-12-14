@@ -28,6 +28,13 @@ import triton.language as tl
 
 from sglang.kernels.ops.quantization.fp8_utils import fp8_dtype_to_triton
 
+try:
+    from triton.experimental import gluon
+    from triton.experimental.gluon import language as gl
+    from triton.experimental.gluon.language import BlockedLayout, SliceLayout
+except ImportError:
+    gluon = None
+
 
 @triton.jit
 def _fp8_quantize_kernel(
@@ -158,3 +165,239 @@ def fp8_quantize(
         **extra_kwargs,
     )
     return out
+
+
+def supports_fused_fp8_quant(width: int, groups: int = 1) -> bool:
+    # One program reduces a whole token. Keep the working set bounded and
+    # require exact power-of-two tiles for both reductions.
+    return (
+        0 < width * groups <= 8192
+        and width & (width - 1) == 0
+        and groups & (groups - 1) == 0
+    )
+
+
+@triton.jit
+def _store_per_token_fp8(
+    values, output, scales, row, offsets, use_reciprocal: tl.constexpr
+):
+    # Match a separate quantizer reading the BF16 output of the preceding op.
+    rounded = values.to(tl.bfloat16).to(tl.float32)
+    amax = tl.max(tl.abs(rounded), axis=None)
+    scale = amax * (1.0 / 448.0)
+    if use_reciprocal:
+        quantized = rounded * tl.div_rn(448.0, tl.where(amax == 0, 1.0, amax))
+    else:
+        quantized = tl.div_rn(rounded, tl.where(amax == 0, 1.0, scale))
+    quantized = tl.minimum(tl.maximum(quantized, -448.0), 448.0)
+    tl.store(scales + row, scale)
+    tl.store(output + offsets, quantized.to(output.dtype.element_ty))
+
+
+@triton.jit
+def _add_rmsnorm_fp8_kernel(
+    x,
+    residual,
+    weight,
+    output,
+    scales,
+    width: tl.constexpr,
+    eps: tl.constexpr,
+    weight_bias: tl.constexpr,
+    use_reciprocal: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, width)
+    offsets = row * width + cols
+    total = tl.load(x + offsets).to(tl.float32) + tl.load(residual + offsets).to(
+        tl.float32
+    )
+    tl.store(residual + offsets, total.to(tl.bfloat16))
+    rstd = 1.0 / tl.sqrt(tl.sum(total * total, axis=0) / width + eps)
+    values = total * rstd * (weight_bias + tl.load(weight + cols).to(tl.float32))
+    _store_per_token_fp8(values, output, scales, row, offsets, use_reciprocal)
+
+
+if gluon is not None:
+
+    @gluon.jit
+    def _add_rmsnorm_fp8_two_rows(
+        x,
+        residual,
+        weight,
+        output,
+        scales,
+        rows,
+        width: gl.constexpr,
+        eps: gl.constexpr,
+        weight_bias: gl.constexpr,
+        even: gl.constexpr,
+    ):
+        # gfx946: two waves cooperate on each row. Packing two rows in one
+        # workgroup keeps reductions local to the waves that own each row.
+        layout: gl.constexpr = BlockedLayout([1, 4], [1, 64], [2, 2], [1, 0])
+        row = gl.program_id(0) * 2 + gl.arange(0, 2, layout=SliceLayout(1, layout))
+        col = gl.arange(0, width, layout=SliceLayout(0, layout))
+        offset = row[:, None] * width + col[None, :]
+        if even:
+            valid = None
+            mask = None
+            other = None
+        else:
+            valid = row < rows
+            mask = valid[:, None]
+            other = 0
+
+        total = gl.load(x + offset, mask, other, cache_modifier=".cg").to(gl.float32)
+        total += gl.load(residual + offset, mask, other, cache_modifier=".cg").to(
+            gl.float32
+        )
+        gl.store(residual + offset, total.to(gl.bfloat16), mask, cache_modifier=".cs")
+
+        rstd = 1.0 / gl.sqrt(gl.sum(total * total, 1) * (1.0 / width) + eps)
+        gamma = weight_bias + gl.load(weight + col).to(gl.float32)
+        values = (total * rstd[:, None] * gamma[None, :]).to(gl.bfloat16).to(gl.float32)
+        peak = gl.max(gl.abs(values), 1)
+        quantized = values * gl.div_rn(448.0, peak)[:, None]
+        quantized = gl.where(
+            peak[:, None] == 0, values, gl.minimum(gl.maximum(quantized, -448.0), 448.0)
+        )
+        gl.store(scales + row, peak * (1.0 / 448.0), valid)
+        gl.store(
+            output + offset,
+            quantized.to(output.dtype.element_ty),
+            mask,
+            cache_modifier=".cs",
+        )
+
+
+@triton.jit
+def _sigmoid_mul_fp8_kernel(x, gate, output, scales, width: tl.constexpr):
+    row = tl.program_id(0)
+    offsets = row * width + tl.arange(0, width)
+    values = tl.load(x + offsets).to(tl.float32)
+    gate_values = tl.load(gate + offsets).to(tl.float32)
+    _store_per_token_fp8(
+        values * tl.sigmoid(gate_values), output, scales, row, offsets, True
+    )
+
+
+@triton.jit
+def _rmsnorm_gated_fp8_kernel(
+    x,
+    gate,
+    weight,
+    output,
+    scales,
+    eps: tl.constexpr,
+    groups: tl.constexpr,
+    width: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, width)
+    group = tl.arange(0, groups)
+    offsets = (row * groups + group[:, None]) * width + cols[None, :]
+    values = tl.load(x + offsets).to(tl.float32)
+    rstd = tl.rsqrt(tl.sum(values * values, axis=1) * (1.0 / width) + eps)
+    gamma = tl.load(weight + cols).to(tl.float32)
+    z = tl.load(gate + offsets).to(tl.float32)
+    values = values * rstd[:, None] * gamma[None, :]
+    values *= z * tl.sigmoid(z)
+    _store_per_token_fp8(values, output, scales, row, offsets, True)
+
+
+def _per_token_fp8_output(x: torch.Tensor, operand: torch.Tensor, weight=None):
+    rows, width = x.shape[0], x.shape[-1]
+    groups = x.shape[1] if x.ndim == 3 else 1
+    if (
+        not supports_fused_fp8_quant(width, groups)
+        or x.shape != operand.shape
+        or (weight is not None and weight.shape != (width,))
+        or not x.is_cuda
+        or any(
+            t.dtype != torch.bfloat16 or t.device != x.device or not t.is_contiguous()
+            for t in (x, operand, weight)
+            if t is not None
+        )
+    ):
+        raise ValueError("Expected compatible contiguous BF16 tensors on one device")
+    output = x.new_empty((rows, groups * width), dtype=torch.float8_e4m3fn)
+    scales = x.new_empty((rows, 1), dtype=torch.float32)
+    return output, scales
+
+
+def fused_add_rmsnorm_fp8(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    weight_bias: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Update residual in place and quantize RMSNorm with gamma = weight + weight_bias."""
+    rows, width = x.shape
+    output, scales = _per_token_fp8_output(x, residual, weight)
+    if rows == 0:
+        return output, scales
+    if gluon is not None and rows >= 4096 and 512 <= width <= 4096:
+        from sglang.srt.utils import is_gfx946
+
+        if is_gfx946(x.device):
+            _add_rmsnorm_fp8_two_rows[(triton.cdiv(rows, 2),)](
+                x,
+                residual,
+                weight,
+                output,
+                scales,
+                rows,
+                width,
+                eps,
+                weight_bias,
+                even=rows % 2 == 0,
+                num_warps=4,
+            )
+            return output, scales
+    _add_rmsnorm_fp8_kernel[(rows,)](
+        x,
+        residual,
+        weight,
+        output,
+        scales,
+        width,
+        eps,
+        weight_bias,
+        rows > 16,
+        num_warps=4,
+    )
+    return output, scales
+
+
+def fused_sigmoid_mul_fp8(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize x * sigmoid(gate) with one E4M3FN scale per token."""
+    rows, width = x.shape
+    output, scales = _per_token_fp8_output(x, gate)
+    if rows:
+        _sigmoid_mul_fp8_kernel[(rows,)](
+            x, gate, output, scales, width, num_warps=4 if rows > 16 else 8
+        )
+    return output, scales
+
+
+def fused_rmsnorm_gated_fp8(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply RMSNorm and SiLU gating per head, then quantize across all heads."""
+    rows, heads, width = x.shape
+    output, scales = _per_token_fp8_output(x, gate, weight)
+    if rows:
+        num_warps = 8 if rows <= 64 else 2 if rows >= 4096 else 4
+        _rmsnorm_gated_fp8_kernel[(rows,)](
+            x, gate, weight, output, scales, eps, heads, width, num_warps=num_warps
+        )
+    return output, scales
