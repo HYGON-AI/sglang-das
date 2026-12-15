@@ -1,5 +1,7 @@
 """Numerical regression for large-group DeepGEMM activation fallback."""
 
+import sys
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -102,3 +104,7 @@ def test_packed_scale_schedule_retains_clamp():
             (restored - ref[e, :count]).abs()
             <= ref[e, :count].abs() * 0.063 + decoded[e, :count, :, None] * 0.01
         )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
