@@ -7,7 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Literal, Optional, Tuple
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
@@ -36,6 +36,12 @@ def workspace_methods():
         "Tuple": Tuple,
         "Optional": Optional,
         "ForwardMode": object,
+        "SWA_WINDOW": 128,
+        "DEFAULT_INDEX_TOPK": 512,
+        "_hcu_bf16_flashmla_requires_combined_kv": True,
+        "_join_bf16_gather_indices": MagicMock(),
+        "triton": SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
+        "gather_upconvert_k_cache_paged": Mock(),
     }
     exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"), scope)
     obj = SimpleNamespace(
@@ -117,7 +123,7 @@ class TestBF16GatherModelDispatch(unittest.TestCase):
             for n in cls.body
             if isinstance(n, ast.FunctionDef) and n.name == "_forward_flash_mla_decode"
         )
-        mode = SimpleNamespace(is_idle=lambda: False)
+        mode = SimpleNamespace(is_decode=lambda: True)
         scope = {
             "torch": torch,
             "Optional": Optional,
@@ -156,6 +162,7 @@ class TestBF16GatherModelDispatch(unittest.TestCase):
                 _dsv4_bf16_flashmla_decode=True,
                 _try_prepare_dsv4_w4a8_bf16_inputs=Mock(return_value=compact_result),
                 _prepare_dsv4_bf16_flashmla_inputs=Mock(return_value=prepared),
+                _use_dsv4_bf16_gather_dedup=Mock(return_value=False),
                 _build_flash_mla_input_dict=Mock(return_value={}),
                 _call_flash_mla_with_kvcache=Mock(
                     return_value=torch.zeros((12, 1, 512))
@@ -164,12 +171,16 @@ class TestBF16GatherModelDispatch(unittest.TestCase):
             scope[method.name](obj, **args)
             obj._try_prepare_dsv4_w4a8_bf16_inputs.assert_called_once()
             if compact_result is None:
+                obj._use_dsv4_bf16_gather_dedup.assert_called_once_with(
+                    args["forward_batch"], 12
+                )
                 obj._prepare_dsv4_bf16_flashmla_inputs.assert_called_once()
                 self.assertNotIn(
                     "logical_forward_mode",
                     obj._prepare_dsv4_bf16_flashmla_inputs.call_args.kwargs,
                 )
             else:
+                obj._use_dsv4_bf16_gather_dedup.assert_not_called()
                 obj._prepare_dsv4_bf16_flashmla_inputs.assert_not_called()
 
     def test_initialization_only_reserves_reuse_lengths_for_w4a8(self):
@@ -217,7 +228,7 @@ class TestBF16GatherModelDispatch(unittest.TestCase):
             self.assertEqual(obj._dsv4_compact_gather_enabled, enabled)
             self.assertEqual(obj._dsv4_query_reuse_zero_lengths is not None, enabled)
 
-    def test_matching_verify_shape_only_uses_compact_for_w4a8(self):
+    def test_matching_verify_shape_prefers_compact_when_available(self):
         for family, provide_api in (
             ("w4a8", True),
             ("w4a8", False),
@@ -252,6 +263,8 @@ class TestBF16GatherModelDispatch(unittest.TestCase):
                     extra_indices=torch.zeros((12, 1, 512), dtype=torch.int32),
                     extra_topk_lengths=torch.full((12,), 512, dtype=torch.int32),
                 )
+                prepare = obj._prepare_dsv4_bf16_flashmla_inputs
+                join_indices = prepare.__globals__["_join_bf16_gather_indices"]
                 with (
                     patch.dict(
                         sys.modules, {"lightop": package, "lightop.kvcache": api}
@@ -264,14 +277,32 @@ class TestBF16GatherModelDispatch(unittest.TestCase):
                         logical_forward_mode=mode, **inputs
                     )
                     if result is None:
-                        obj._prepare_dsv4_bf16_flashmla_inputs(**inputs)
+                        result = prepare(**inputs)
+                self.assertEqual(result[3:], (None, None, None))
                 if family == "w4a8" and provide_api:
                     compact.assert_called_once()
                     plain.assert_not_called()
+                    join_indices.__getitem__.assert_not_called()
                     self.assertEqual(compact.call_args.kwargs["reuse_group"], 6)
                 else:
                     compact.assert_not_called()
                     plain.assert_called_once()
+                    join_indices.__getitem__.assert_called_once_with((12,))
+                    launch = join_indices.__getitem__.return_value
+                    launch.assert_called_once()
+                    gather_args = plain.call_args.args
+                    swa_out, extra_out = gather_args[3], gather_args[9]
+                    self.assertTrue(swa_out.is_contiguous())
+                    self.assertTrue(extra_out.is_contiguous())
+                    self.assertEqual(result[0].shape, (60, 128, 1, 512))
+                    self.assertEqual(result[0].data_ptr(), swa_out.data_ptr())
+                    self.assertEqual(
+                        extra_out.data_ptr() - swa_out.data_ptr(),
+                        swa_out.numel() * swa_out.element_size(),
+                    )
+                    self.assertEqual(
+                        launch.call_args.args[6:], (12 * 128, 128, 512, 1024)
+                    )
 
     def test_mixed_w4a8_checkpoint_is_not_misclassified_by_other_8bit_weights(self):
         self.assertEqual(model_family(w4a8_config()), "w4a8")
@@ -325,19 +356,54 @@ class TestBF16GatherModelDispatch(unittest.TestCase):
             config["config_groups"]["routed"]["input_activations"][field] = value
             self.assertEqual(model_family(config), "original")
 
-    def test_fp8_workspace_keeps_its_original_exact_topk_layout(self):
+    def test_fp8_workspace_keeps_per_call_exact_topk_layout(self):
         obj = workspace_methods()
         obj._dsv4_compact_gather_enabled = False
         with patch.object(
             torch.cuda, "is_current_stream_capturing", return_value=False
         ):
-            obj._get_dsv4_bf16_flashmla_workspace("swa", 2, 128)
+            eager_kv, _ = obj._get_dsv4_bf16_flashmla_workspace("swa", 2, 128)
         with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
-            with self.assertRaisesRegex(RuntimeError, "before CUDA graph capture"):
-                obj._get_dsv4_bf16_flashmla_workspace("swa", 2, 64)
+            capture_kv, capture_indices = obj._get_dsv4_bf16_flashmla_workspace(
+                "swa", 2, 64
+            )
+        self.assertEqual(eager_kv.shape, (2, 128, 1, 512))
+        self.assertEqual(capture_kv.shape, (2, 64, 1, 512))
+        self.assertEqual(capture_indices.shape, (2, 1, 64))
+        self.assertFalse(obj._dsv4_bf16_flashmla_workspaces)
 
 
 class TestBF16GatherWorkspace(unittest.TestCase):
+    def test_unmatched_extra_shape_uses_triton_combined_cache_on_gfx936(self):
+        obj = workspace_methods()
+        obj._dsv4_lightop_bf16_gather = True
+        plain = Mock()
+        obj._dsv4_lightop_kvcache_op = SimpleNamespace(
+            dsv4_gather_upconvert_dual_k_cache_paged=plain
+        )
+        cache = torch.zeros((1, 256, 1, 584), dtype=torch.uint8)
+        swa_lengths = torch.tensor([64, 128], dtype=torch.int32)
+        extra_lengths = torch.tensor([128, 0], dtype=torch.int32)
+        prepare = obj._prepare_dsv4_bf16_flashmla_inputs
+        with patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=False
+        ):
+            result = prepare(
+                swa_k_cache=cache,
+                swa_indices=torch.zeros((2, 1, 128), dtype=torch.int32),
+                swa_topk_lengths=swa_lengths,
+                extra_k_cache=cache,
+                extra_indices=torch.zeros((2, 1, 256), dtype=torch.int32),
+                extra_topk_lengths=extra_lengths,
+            )
+        plain.assert_not_called()
+        gather = prepare.__globals__["gather_upconvert_k_cache_paged"]
+        self.assertEqual(gather.call_count, 2)
+        self.assertIs(gather.call_args.kwargs["output_offsets"], swa_lengths)
+        self.assertEqual(result[0].shape, (2, 384, 1, 512))
+        torch.testing.assert_close(result[2], swa_lengths + extra_lengths)
+        self.assertEqual(result[3:], (None, None, None))
+
     def test_old_lightop_without_compact_api_keeps_single_gather(self):
         obj = workspace_methods()
         obj._dsv4_lightop_bf16_gather = True
