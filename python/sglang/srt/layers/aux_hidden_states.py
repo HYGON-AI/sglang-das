@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, List, Optional, Union
 
 import torch
@@ -12,6 +13,16 @@ if TYPE_CHECKING:
 # Two representations coexist: models migrated to AuxHiddenStatePacker pass one
 # packed [tokens, K * hidden] tensor, the rest still pass a list of K tensors.
 AuxHiddenStates = Union[torch.Tensor, List[torch.Tensor]]
+
+
+@dataclass
+class CPShardedAuxHiddenStates:
+    """Rank-local captures deferred to eager DSPARK draft KV injection."""
+
+    local_hidden: torch.Tensor
+    cp_size: int
+    total_tokens: int
+    cp_group: object
 
 
 class AuxHiddenStateList(list):

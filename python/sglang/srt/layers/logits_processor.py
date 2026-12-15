@@ -37,7 +37,11 @@ from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
 from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
-from sglang.srt.layers.aux_hidden_states import AuxHiddenStates, pack_aux_hidden_states
+from sglang.srt.layers.aux_hidden_states import (
+    AuxHiddenStates,
+    CPShardedAuxHiddenStates,
+    pack_aux_hidden_states,
+)
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     attn_tp_all_gather,
@@ -181,6 +185,12 @@ class LogitsProcessorOutput:
     # Greedy EAGLE3 fast path.  When populated, the draft worker consumes
     # these ids directly and ``next_token_logits`` is intentionally None.
     draft_topk_index: Optional[torch.Tensor] = None
+
+    # Legacy CP prefill only; DSPARK consumes these shards before returning.
+    cp_aux_hidden_states: Optional[CPShardedAuxHiddenStates] = dataclasses.field(
+        default=None, kw_only=True
+    )
+
     ## Part 2: This part will be assigned in python/sglang/srt/layers/sampler.py::Sampler
     # he log probs of output tokens, if SGLANG_RETURN_ORIGINAL_LOGPROB = True, will get the log probs before applying temperature. If False, will get the log probs before applying temperature.
     next_token_logprobs: Optional[torch.Tensor] = None

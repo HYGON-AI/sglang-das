@@ -382,6 +382,38 @@ def cp_all_gather_rerange_finish(handle):
     return _interleave_cp_output(output_tensor, cp_size)
 
 
+def iter_cp_aux_hidden_chunks(sharded, chunk_bytes=64 * 1024 * 1024):
+    """Yield global-order rows in a borrowed buffer, valid until the next chunk.
+
+    The consumer must enqueue reads on the current stream before advancing.
+    """
+    x, cp_size = sharded.local_hidden, sharded.cp_size
+    # The draft's current parallel context may differ from the target CP group.
+    group = sharded.cp_group
+    assert group.world_size == cp_size
+    assert x.ndim == 2 and x.is_contiguous()
+    assert 0 < sharded.total_tokens <= x.shape[0] * cp_size
+    rows = min(
+        x.shape[0], max(1, chunk_bytes // (cp_size * x.shape[1] * x.element_size()))
+    )
+    with use_symmetric_memory(group, disabled=not is_allocation_symmetric()):
+        scratch = x.new_empty((rows * cp_size, x.shape[1]))
+    ordered = x.new_empty(scratch.shape)
+    for start in range(0, x.shape[0], rows):
+        count = min(rows, x.shape[0] - start)
+        offset = start * cp_size
+        real = min(count * cp_size, sharded.total_tokens - offset)
+        if real <= 0:
+            break
+        gathered = scratch[: count * cp_size]
+        group.all_gather_into_tensor(gathered, x[start : start + count])
+        output = ordered[: count * cp_size]
+        output.view(count, cp_size, x.shape[1]).copy_(
+            gathered.view(cp_size, count, x.shape[1]).transpose(0, 1)
+        )
+        yield offset, output[:real]
+
+
 def cp_all_gather_rerange_output(
     input_tensor, cp_size, forward_batch, stream, *, chunk_large_output=False
 ):
