@@ -34,6 +34,8 @@ from typing import (
 import msgspec
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 
 from sglang.kernels.ops.attention.dsv4.decode_attention_sm100 import (
     can_use_swapab_attention,
@@ -205,9 +207,11 @@ from sglang.srt.utils import (
 from sglang.srt.utils.common import is_sm120_supported
 
 _is_hcu = is_hcu()
-_hcu_selected_topk_supported = _is_hcu and getattr(
-    torch.cuda.get_device_properties(0), "gcnArchName", ""
-).startswith(("gfx936", "gfx938"))
+_hcu_gcn_arch = (
+    getattr(torch.cuda.get_device_properties(0), "gcnArchName", "") if _is_hcu else ""
+)
+_hcu_selected_topk_supported = _hcu_gcn_arch.startswith(("gfx936", "gfx938"))
+_hcu_bf16_flashmla_requires_combined_kv = _hcu_gcn_arch.startswith("gfx936")
 _is_sm120 = is_sm120_supported()
 _use_hcu_index_q_rope_pack = _is_hcu and get_bool_env_var(
     "SGLANG_HCU_INDEX_Q_ROPE_PACK", default="true"
@@ -237,6 +241,36 @@ _HCU_ENCODER_PREFILL_VALIDATION_STEPS = int(
 SWA_WINDOW = 128
 DEFAULT_INDEX_TOPK = 512
 PAGE_INDEX_ALIGNED_SIZE = 64
+
+
+@triton.jit
+def _join_bf16_gather_indices(
+    swa_ids,
+    extra_ids,
+    swa_lens,
+    extra_lens,
+    joined_ids,
+    joined_lens,
+    extra_offset: tl.constexpr,
+    swa_width: tl.constexpr,
+    extra_width: tl.constexpr,
+    block: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.arange(0, block)
+    swa_len = tl.load(swa_lens + row)
+    extra_len = tl.load(extra_lens + row)
+    total_len = swa_len + extra_len
+    from_swa = col < swa_len
+    from_extra = (col >= swa_len) & (col < total_len)
+    swa = tl.load(swa_ids + row * swa_width + col, from_swa, other=-1)
+    extra = tl.load(
+        extra_ids + row * extra_width + col - swa_len, from_extra, other=-1
+    )
+    extra = tl.where(extra >= 0, extra + extra_offset, -1)
+    width = swa_width + extra_width
+    tl.store(joined_ids + row * width + col, tl.where(from_swa, swa, extra), col < width)
+    tl.store(joined_lens + row, total_len)
 
 
 @functools.lru_cache(maxsize=None)
@@ -6339,11 +6373,13 @@ class DeepseekV4AttnBackend(
         extra_topk = 0 if extra_indices is None else extra_indices.shape[-1]
 
         if self._dsv4_lightop_bf16_gather:
-            import lightop.kvcache as lightop_kvcache
+            try:
+                from lightop.kvcache import (
+                    dsv4_gather_upconvert_compact_k_cache_paged as compact_gather,
+                )
+            except ImportError:
+                return None
 
-            compact_gather = getattr(
-                lightop_kvcache, "dsv4_gather_upconvert_compact_k_cache_paged", None
-            )
             common = (
                 swa_k_cache.is_cuda
                 and swa_k_cache.shape[1] == 256
@@ -6378,7 +6414,7 @@ class DeepseekV4AttnBackend(
                 and extra_indices.dtype == torch.int32
                 and extra_topk_lengths.dtype == torch.int32
             )
-            if compact_gather is not None and (draft or dual):
+            if draft or dual:
                 swa_ids = swa_indices[:, 0, :].contiguous()
                 swa_lens = swa_topk_lengths.reshape(-1).contiguous()
                 group = 1
@@ -6503,15 +6539,37 @@ class DeepseekV4AttnBackend(
         assert swa_indices.ndim == 3 and swa_indices.shape[1] == 1
         num_queries, _, swa_topk = swa_indices.shape
         extra_topk = 0 if extra_indices is None else extra_indices.shape[-1]
+        combined_topk = swa_topk + extra_topk
+        requires_combined_kv = (
+            _hcu_bf16_flashmla_requires_combined_kv and extra_k_cache is not None
+        )
+        shared_kv = (
+            requires_combined_kv
+            and swa_topk == SWA_WINDOW
+            and extra_topk == DEFAULT_INDEX_TOPK
+            and swa_k_cache.shape[-1] == extra_k_cache.shape[-1] == 584
+        )
 
-        if self._dsv4_lightop_bf16_gather:
+        if self._dsv4_lightop_bf16_gather and (not requires_combined_kv or shared_kv):
             op = self._dsv4_lightop_kvcache_op
             if op is None:
                 raise RuntimeError("DSV4 LightOp gather backend was not initialized")
 
-            swa_gathered, swa_compact = self._get_dsv4_bf16_flashmla_workspace(
-                "swa", num_queries, swa_topk
-            )
+            if shared_kv:
+                gathered_kv, joined_indices = self._get_dsv4_bf16_flashmla_workspace(
+                    "combined", num_queries, combined_topk
+                )
+                # LightOp writes to two contiguous segments in FlashMLA's buffer.
+                flat_kv = gathered_kv.view(-1, 1, 512)
+                extra_offset = num_queries * swa_topk
+                swa_gathered = flat_kv[:extra_offset].view(num_queries, swa_topk, 1, 512)
+                swa_compact = torch.empty(
+                    (num_queries, 1, swa_topk), dtype=torch.int32, device=self.device
+                )
+            else:
+                swa_gathered, swa_compact = self._get_dsv4_bf16_flashmla_workspace(
+                    "swa", num_queries, swa_topk
+                )
             swa_indices_2d = swa_indices[:, 0, :].contiguous()
             swa_lengths = swa_topk_lengths.reshape(-1).contiguous()
             swa_cache_u8 = swa_k_cache.view(torch.uint8)
@@ -6562,9 +6620,17 @@ class DeepseekV4AttnBackend(
             assert extra_indices is not None and extra_topk_lengths is not None
             assert extra_indices.ndim == 3 and extra_indices.shape[1] == 1
             assert extra_indices.shape[0] == num_queries
-            extra_gathered, extra_compact = self._get_dsv4_bf16_flashmla_workspace(
-                "extra", num_queries, extra_topk
-            )
+            if shared_kv:
+                extra_gathered = flat_kv[extra_offset:].view(
+                    num_queries, extra_topk, 1, 512
+                )
+                extra_compact = torch.empty(
+                    (num_queries, 1, extra_topk), dtype=torch.int32, device=self.device
+                )
+            else:
+                extra_gathered, extra_compact = self._get_dsv4_bf16_flashmla_workspace(
+                    "extra", num_queries, extra_topk
+                )
             extra_indices_2d = extra_indices[:, 0, :].contiguous()
             extra_lengths = extra_topk_lengths.reshape(-1).contiguous()
             extra_cache_u8 = extra_k_cache.view(torch.uint8)
@@ -6602,6 +6668,29 @@ class DeepseekV4AttnBackend(
                     extra_compact,
                     extra_k_cache.shape[1],
                 )
+            if shared_kv:
+                joined_lengths = torch.empty_like(swa_lengths)
+                _join_bf16_gather_indices[(num_queries,)](
+                    swa_compact,
+                    extra_compact,
+                    swa_lengths,
+                    extra_lengths,
+                    joined_indices,
+                    joined_lengths,
+                    extra_offset,
+                    swa_topk,
+                    extra_topk,
+                    triton.next_power_of_2(combined_topk),
+                    num_warps=4,
+                )
+                return (
+                    flat_kv.view(-1, swa_topk, 1, 512),
+                    joined_indices,
+                    joined_lengths,
+                    None,
+                    None,
+                    None,
+                )
             return (
                 swa_gathered,
                 swa_compact,
@@ -6612,7 +6701,6 @@ class DeepseekV4AttnBackend(
             )
 
         # Preserve the original Triton fallback and its combined-cache ABI.
-        combined_topk = swa_topk + extra_topk
         gathered_kv, compact_indices = self._get_dsv4_bf16_flashmla_workspace(
             "combined", num_queries, combined_topk
         )

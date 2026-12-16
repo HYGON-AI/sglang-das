@@ -105,6 +105,11 @@ from sglang.srt.function_call.utils import (
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.parser.conversation import generate_chat_conv
+from sglang.srt.parser.deepseek_recipe_output import (
+    DeepSeekRecipeOutputParser,
+    DeepSeekV41RecipeTokenizer,
+    deepseek_recipe_available,
+)
 from sglang.srt.parser.hunyuan_reasoning import (
     normalize_hunyuan_reasoning_effort,
     uses_hunyuan_reasoning_effort,
@@ -1003,6 +1008,119 @@ class OpenAIServingChat(OpenAIServingBase):
             canonical.extend(cls._sort_tool_message_run(run, tool_calls))
         return canonical
 
+    @functools.cached_property
+    def _dsv41_recipe_tokenizer(self) -> DeepSeekV41RecipeTokenizer:
+        return DeepSeekV41RecipeTokenizer(self.tokenizer_manager.tokenizer)
+
+    def _stream_dsv41_recipe(
+        self,
+        *,
+        content,
+        index,
+        request,
+        created,
+        parser_dict,
+        has_tool_calls,
+        choice_logprobs,
+        finish_reason_type,
+        continuous_usage_stats,
+    ):
+        if index not in parser_dict:
+            continued = None
+            if request.continue_final_message and request.messages[-1].role == "assistant":
+                continued = request.messages[-1].model_dump(exclude_none=True)
+            recipe_tokenizer = self._dsv41_recipe_tokenizer
+            parser_dict[index] = DeepSeekRecipeOutputParser(
+                recipe_tokenizer,
+                thinking_stage=recipe_tokenizer.parse_start(
+                    thinking=self._get_reasoning_from_request(request),
+                    continued=continued,
+                ),
+                parse_tool_calls=True,
+                parse_json_output=request.response_format is not None
+                and request.response_format.type in ("json_object", "json_schema"),
+                separate_reasoning=bool(self.reasoning_parser) and request.separate_reasoning,
+                stream_reasoning=request.stream_reasoning,
+                stop=[request.stop] if isinstance(request.stop, str) else request.stop or (),
+                callable_names=frozenset(t.function.name for t in self._effective_tools(request)),
+            )
+
+        # The old image also reports cumulative output IDs. Use the reported
+        # token count as the snapshot boundary, as in upstream #45907.
+        parser = parser_dict[index]
+        meta = content["meta_info"]
+        token_count = meta["completion_tokens"]
+        output_ids = content["output_ids"]
+        if not get_serving().incremental_streaming_output:
+            output_ids = output_ids[parser.num_consumed_tokens:token_count]
+        elif finish_reason_type == "abort":
+            output_ids = output_ids[:max(0, token_count - parser.num_consumed_tokens)]
+
+        if finish_reason_type is None:
+            delta = parser.feed(output_ids)
+        else:
+            delta = parser.finish(
+                output_ids, meta["finish_reason"], keep_matched_stop=request.no_stop_trim
+            )
+
+        usage = None
+        if continuous_usage_stats:
+            usage = UsageProcessor.calculate_token_usage(
+                prompt_tokens=self._reported_prompt_tokens(meta),
+                completion_tokens=token_count,
+                reasoning_tokens=meta.get("reasoning_tokens", 0),
+                cached_tokens=self._continuous_usage_cached_details(content),
+            )
+
+        fields = dict(
+            chunk_id=meta["id"],
+            created=created,
+            model=request.model,
+            index=index,
+            usage=usage.model_dump() if usage is not None else None,
+        )
+        for key, value in (
+            ("reasoning_content", delta.reasoning),
+            ("content", delta.content),
+        ):
+            if value:
+                yield build_sse_content(**fields, **{key: value}, logprobs=choice_logprobs)
+                choice_logprobs = None
+
+        history_count = self._get_history_tool_calls_cnt(request)
+        for piece in delta.tool_calls:
+            has_tool_calls[index] = True
+            call = ToolCall(
+                index=piece.index,
+                id=(
+                    self._process_tool_call_id(
+                        ToolCallItem(tool_index=piece.index, name=piece.name, parameters=""),
+                        history_count,
+                    )
+                    if piece.name is not None
+                    else None
+                ),
+                function=FunctionResponse(name=piece.name, arguments=piece.arguments),
+            )
+            chunk = ChatCompletionStreamResponse(
+                id=meta["id"],
+                created=created,
+                model=request.model,
+                choices=[
+                    ChatCompletionResponseStreamChoice(
+                        index=index,
+                        delta=DeltaMessage(tool_calls=[call]),
+                        logprobs=choice_logprobs,
+                        finish_reason=None,
+                    )
+                ],
+                usage=usage,
+            )
+            yield f"data: {chunk.model_dump_json()}\n\n"
+            choice_logprobs = None
+        if choice_logprobs is not None:
+            yield build_sse_content(**fields, logprobs=choice_logprobs)
+
     async def _generate_stream_content(
         self,
         content: Dict[str, Any],
@@ -1021,6 +1139,26 @@ class OpenAIServingChat(OpenAIServingBase):
         completion_tokens: Dict[int, int],
     ) -> AsyncGenerator[str, None]:
         """Generate SSE chunks for streaming content."""
+        if (
+            self.tool_call_parser == "deepseekv41"
+            and request.task is None
+            and self._tool_call_parsing_active(request)
+            and deepseek_recipe_available()
+        ):
+            for chunk in self._stream_dsv41_recipe(
+                content=content,
+                index=index,
+                request=request,
+                created=created,
+                parser_dict=parser_dict,
+                has_tool_calls=has_tool_calls,
+                choice_logprobs=choice_logprobs,
+                finish_reason_type=finish_reason_type,
+                continuous_usage_stats=continuous_usage_stats,
+            ):
+                yield chunk
+            return
+
         offset = stream_offsets.get(index, 0)
         if get_serving().incremental_streaming_output:
             delta = content["text"]
