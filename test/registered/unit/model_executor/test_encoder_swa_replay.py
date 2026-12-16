@@ -14,6 +14,7 @@ from sglang.kernels.ops.attention.dsv4_attn_metadata_kernels import (
 from sglang.srt.arg_groups import deepseek_v4_hook
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.parallel_state import GroupCoordinator
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
     DeepseekV4AttnBackend,
@@ -34,7 +35,9 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.encoder_swa_replay import (
     _build_replay_batch,
+    _check_hcu_cp_replay_plan,
     _fold_batch,
+    _hcu_fold_supported,
     drop_folded_rows,
     folded_replay_rows,
     run_encoder_swa_replay,
@@ -88,6 +91,12 @@ class TestHcuSeparateReplay(CustomTestCase):
             if disagree:
                 plans[-1] = (("different-request", True, prefix),)
 
+        def gather_frames(frames, frame, group):
+            for other in frames:
+                other.copy_(frame)
+            if disagree:
+                frames[-1][0] ^= 1
+
         def init(replay, model_runner, **kwargs):
             self.assertIs(model_runner, runner)
             self.assertTrue(kwargs["encoder_swa_replay"])
@@ -110,6 +119,7 @@ class TestHcuSeparateReplay(CustomTestCase):
                 ),
             ),
             patch("torch.distributed.all_gather_object", side_effect=gather),
+            patch("torch.distributed.all_gather", side_effect=gather_frames),
             patch.object(ForwardBatch, "init_new", side_effect=init),
         ):
             run_encoder_swa_replay(SimpleNamespace(model_runner=runner), batch)
@@ -134,6 +144,252 @@ class TestHcuSeparateReplay(CustomTestCase):
         backend = DeepseekV4AttnBackend.__new__(DeepseekV4AttnBackend)
         with patch("sglang.srt.layers.attention.deepseek_v4_backend._is_hcu", False):
             self.assertTrue(backend.folds_encoder_swa_replay)
+
+
+class TestHcuFoldCapacity(CustomTestCase):
+    def test_fold_respects_chunk_and_megamoe_capacity(self):
+        runner = SimpleNamespace(
+            attn_backend=SimpleNamespace(is_dsv41=True),
+            spec_algorithm=SpeculativeAlgorithm.DSPARK,
+            token_to_kv_pool=object(),
+        )
+        parallel = SimpleNamespace(
+            attn_cp_size=8,
+            attn_tp_size=1,
+            attn_dp_size=1,
+            pp_size=1,
+            cp_strategy="interleave",
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            reqs=[object()],
+            prefix_lens=[2304],
+            multimodal_inputs=None,
+            global_num_tokens=None,
+        )
+        resources = SimpleNamespace(experts_capturer=None, indexer_capturer=None)
+        schedule = SimpleNamespace(chunked_prefill_size=32768)
+        with (
+            patch(
+                "sglang.srt.layers.cp.padding.get_cp_padding_align_size", return_value=8
+            ),
+            patch("sglang.srt.layers.cp.utils.enable_cp_v2", return_value=False),
+            patch(
+                "sglang.srt.mem_cache.cp_cache_layer_split.deepseek_v4_helpers."
+                "is_cp_cache_layer_split_deepseek_v4_pool",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.runtime_context.get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="prefill"),
+            ),
+            patch("sglang.srt.runtime_context.get_resources", return_value=resources),
+            patch("sglang.srt.runtime_context.get_schedule", return_value=schedule),
+            patch(
+                "sglang.srt.runtime_context.max_prefill_buffer_tokens", return_value=32768
+            ),
+            patch("sglang.srt.layers.moe.get_moe_a2a_backend") as backend,
+            patch.object(
+                envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK,
+                "get",
+            ) as rank_capacity,
+        ):
+            for new_rows, chunk_size, cap, megamoe, capture, expected in (
+                (4096, 4096, 4096, True, False, False),
+                (4096, 32768, 4096, True, True, False),
+                (4096, 32768, 512, True, False, False),
+                (4096, 32768, 528, True, False, True),
+                (4097, 32768, 528, True, False, False),  # pads to 529 rows/rank
+                (4097, 32768, 529, True, False, True),
+                (4097, 32768, 512, False, False, True),
+            ):
+                with self.subTest(
+                    new_rows=new_rows,
+                    chunk_size=chunk_size,
+                    cap=cap,
+                    megamoe=megamoe,
+                    capture=capture,
+                ):
+                    batch.extend_lens = [new_rows]
+                    schedule.chunked_prefill_size = chunk_size
+                    rank_capacity.return_value = cap
+                    backend.return_value.is_megamoe.return_value = megamoe
+                    resources.experts_capturer = object() if capture else None
+                    self.assertEqual(
+                        _hcu_fold_supported(runner, batch, parallel), expected
+                    )
+
+    def test_multi_request_fold_respects_capacity_and_extend_floor(self):
+        runner = SimpleNamespace(
+            attn_backend=SimpleNamespace(is_dsv41=True),
+            spec_algorithm=SpeculativeAlgorithm.DSPARK,
+            token_to_kv_pool=object(),
+        )
+        parallel = SimpleNamespace(
+            attn_cp_size=8,
+            attn_tp_size=1,
+            attn_dp_size=1,
+            pp_size=1,
+            cp_strategy="interleave",
+        )
+        resources = SimpleNamespace(experts_capturer=None, indexer_capturer=None)
+        schedule = SimpleNamespace(chunked_prefill_size=32768)
+        with (
+            patch(
+                "sglang.srt.layers.cp.padding.get_cp_padding_align_size", return_value=8
+            ),
+            patch("sglang.srt.layers.cp.utils.enable_cp_v2", return_value=False),
+            patch(
+                "sglang.srt.mem_cache.cp_cache_layer_split.deepseek_v4_helpers."
+                "is_cp_cache_layer_split_deepseek_v4_pool",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.runtime_context.get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="prefill"),
+            ),
+            patch("sglang.srt.runtime_context.get_resources", return_value=resources),
+            patch("sglang.srt.runtime_context.get_schedule", return_value=schedule),
+            patch(
+                "sglang.srt.runtime_context.max_prefill_buffer_tokens", return_value=32768
+            ),
+            patch("sglang.srt.layers.moe.get_moe_a2a_backend") as backend,
+            patch.object(
+                envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK,
+                "get",
+            ) as rank_capacity,
+        ):
+            backend.return_value.is_megamoe.return_value = True
+            rank_capacity.return_value = 4096
+
+            # 4 hitting requests within 32768 budget: 4*(512+128)=2560 <= 32768 -> True
+            batch = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                reqs=[object() for _ in range(4)],
+                encoder_swa_reset=[True, True, True, True],
+                prefix_lens=[3584, 3584, 3584, 3584],
+                extend_lens=[512, 512, 512, 512],
+                extend_num_tokens=2048,
+                extend_logprob_start_lens=[512, 512, 512, 512],
+                multimodal_inputs=None,
+                global_num_tokens=[2048],
+            )
+            self.assertTrue(_hcu_fold_supported(runner, batch, parallel))
+
+            # Mixed hitting + non-hitting (prefix=0, extend=64 or reset=False, extend=64) -> True
+            batch_mixed = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                reqs=[object(), object(), object()],
+                encoder_swa_reset=[True, True, False],
+                prefix_lens=[3584, 0, 3584],
+                extend_lens=[512, 64, 64],
+                extend_num_tokens=640,
+                extend_logprob_start_lens=[512, 64, 64],
+                multimodal_inputs=None,
+                global_num_tokens=[640],
+            )
+            self.assertTrue(_hcu_fold_supported(runner, batch_mixed, parallel))
+
+            # Exceeding MegaMoE/chunk capacity: 51 * 512 + 51 * 128 = 32640 <= 32768 (True),
+            # 52 * 512 + 52 * 128 = 33280 > 32768 (False)
+            batch_51 = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                reqs=[object() for _ in range(51)],
+                encoder_swa_reset=[True] * 51,
+                prefix_lens=[3584] * 51,
+                extend_lens=[512] * 51,
+                extend_num_tokens=51 * 512,
+                extend_logprob_start_lens=[512] * 51,
+                multimodal_inputs=None,
+                global_num_tokens=[51 * 512],
+            )
+            self.assertTrue(_hcu_fold_supported(runner, batch_51, parallel))
+
+            batch_52 = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                reqs=[object() for _ in range(52)],
+                encoder_swa_reset=[True] * 52,
+                prefix_lens=[3584] * 52,
+                extend_lens=[512] * 52,
+                extend_num_tokens=52 * 512,
+                extend_logprob_start_lens=[512] * 52,
+                multimodal_inputs=None,
+                global_num_tokens=[52 * 512],
+            )
+            self.assertFalse(_hcu_fold_supported(runner, batch_52, parallel))
+
+            # Any hitting request with extend < 128 -> False
+            batch_short = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                reqs=[object(), object()],
+                encoder_swa_reset=[True, True],
+                prefix_lens=[3584, 3584],
+                extend_lens=[512, 64],
+                extend_num_tokens=576,
+                extend_logprob_start_lens=[512, 64],
+                multimodal_inputs=None,
+                global_num_tokens=[576],
+            )
+            self.assertFalse(_hcu_fold_supported(runner, batch_short, parallel))
+
+
+class TestHcuReplayPlanConsensus(unittest.TestCase):
+    def _check(self, plans, *, differing_frame=False, oversized_peer=False):
+        def gather(frames, frame, group):
+            self.assertEqual(frame.device.type, "cpu")
+            self.assertEqual(frame.dtype, torch.uint8)
+            self.assertTrue(frame.is_contiguous())
+            for other in frames:
+                other.copy_(frame)
+            if differing_frame:
+                frames[-1][0] ^= 1
+            if oversized_peer:
+                frames[-1][:8] = torch.tensor(list((100000).to_bytes(8, "little")))
+
+        def gather_objects(outputs, plan, group):
+            outputs[:] = plans
+
+        with (
+            patch("torch.distributed.all_gather", side_effect=gather) as frames,
+            patch("torch.distributed.all_gather_object", side_effect=gather_objects) as objects,
+        ):
+            _check_hcu_cp_replay_plan(plans[0], len(plans), object())
+        return frames.call_count, objects.call_count
+
+    def test_normal_complete_plan_needs_one_collective(self):
+        for plan in [(), (("request", False, 0),),
+                     (("\u56fe\u7247\x00\n", True, 2304), ("request", False, 131072))]:
+            with self.subTest(plan=plan):
+                self.assertEqual(self._check([plan, plan]), (1, 0))
+
+    def test_rid_reset_prefix_and_order_disagreement_still_fails(self):
+        first = (("a", True, 2304), ("b", False, 65536))
+        for other in [(("different", True, 2304), ("b", False, 65536)),
+                      (("a", False, 2304), ("b", False, 65536)),
+                      (("a", True, 2306), ("b", False, 65536)),
+                      tuple(reversed(first))]:
+            with self.subTest(other=other), self.assertRaisesRegex(RuntimeError, "plan differs across CP ranks"):
+                self._check([first, other], differing_frame=True)
+
+    def test_long_plan_uses_original_object_comparison(self):
+        plan = (("long" * 2000, True, 2304),)
+        self.assertEqual(self._check([plan, plan]), (1, 1))
+
+    def test_one_oversized_peer_takes_the_common_fallback(self):
+        first = (("short", True, 2304),)
+        other = (("long" * 2000, True, 2304),)
+        with self.assertRaisesRegex(RuntimeError, "plan differs across CP ranks"):
+            self._check([first, other], oversized_peer=True)
+
+    def test_nonstandard_plan_retains_python_equality_semantics(self):
+        # Different JSON types may compare equal in Python, and vice versa.
+        self.assertEqual(self._check([((1, True, 0),), ((True, True, 0),)]), (1, 1))
+        with self.assertRaisesRegex(RuntimeError, "plan differs across CP ranks"):
+            self._check([(((1,), True, 0),), (([1], True, 0),)])
+
+    def test_different_frames_do_not_replace_the_exact_fallback(self):
+        plan = (("same", True, 2304),)
+        self.assertEqual(self._check([plan, plan], differing_frame=True), (1, 1))
 
 
 def _loc(slot, pos):
