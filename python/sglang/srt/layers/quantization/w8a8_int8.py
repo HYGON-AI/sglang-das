@@ -313,6 +313,17 @@ class W8A8Int8LinearMethod(LinearMethodBase):
         x_q_2d = x_q.view(-1, x_q.shape[-1])
         x_scale_2d = x_scale.view(-1, x_scale.shape[-1])
 
+        if (_is_hcu and self.w8a8_strategy != 3
+            and os.environ.get("SGLANG_HCU_WQB_HPRE", "0") == "1"):
+            from sglang.kernels.ops.gemm.wqb_hpre import try_wqb_hpre
+
+            candidate = try_wqb_hpre(
+                x_q_2d, layer.weight, x_scale_2d, layer.weight_scale,
+                output_dtype, bias,
+            )
+            if candidate is not None:
+                return candidate.view(*x_q.shape[:-1], layer.weight.shape[1])
+
         if _is_hcu and self.w8a8_strategy == 3:
             output_shape = [*x_q.shape[:-1], layer.weight.shape[0]]
             output = compressed_quant_ops.blaslt_scaled_mm(
