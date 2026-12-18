@@ -72,6 +72,8 @@ _is_cpu_arm64 = is_host_cpu_arm64()
 if _is_hcu:
     from lightop.quant import per_token_quant_int8
 
+    from sglang.srt.layers.quantization.w8a8_small_m import triton_w8a8_small_mm
+
 if _is_cuda:
     from sgl_kernel import int8_scaled_mm  # noqa: F401 -- registers the custom op
 
@@ -327,6 +329,18 @@ class W8A8Int8LinearMethod(LinearMethodBase):
                 output = output + bias
         else:
             output_shape = [*x_q.shape[:-1], layer.weight.shape[1]]
+            if _is_hcu and envs.SGLANG_USE_TRITON_W8A8_SMALL_M.get():
+                output = triton_w8a8_small_mm(
+                    x_q_2d,
+                    layer.weight,
+                    x_scale_2d,
+                    layer.weight_scale,
+                    out_dtype=output_dtype,
+                    bias=bias,
+                )
+                if output is not None:
+                    return output.view(output_shape)
+
             output = quant_ops.triton_scaled_mm(
                 x_q_2d,
                 layer.weight,
