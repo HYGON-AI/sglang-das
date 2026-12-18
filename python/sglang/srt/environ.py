@@ -1091,6 +1091,9 @@ class Envs:
     SGLANG_ENABLE_DP_ATTENTION_LOCAL_CONTROL_BROADCAST = EnvBool(False)
     SGLANG_KV_LAYOUT_HCU_FA = EnvBool(True)
     SGLANG_USE_LIGHTOP = EnvBool(False)
+    # Opt-in: use the small-M Triton int8 GEMM for HCU W8A8 dense layers
+    # (M <= 32 and tuned DSV4.1 shapes); otherwise keep the lightop path.
+    SGLANG_USE_TRITON_W8A8_SMALL_M = EnvBool(False)
     # Use fused HCU BF16 routing when the backend and inputs are supported.
     SGLANG_HCU_ENABLE_DSV41_BF16_MEGA_GATE = EnvBool(True)
     SGLANG_HCU_DSV41_BF16_MAIN_PROJ_PREPACK = EnvBool(False)
