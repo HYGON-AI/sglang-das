@@ -1159,6 +1159,16 @@ class C4IndexerBackendMixin:
                 use_lightop = _is_hcu and not (
                     use_fp4_indexer or _use_tilelang or _use_aiter
                 )
+                # gfx92a's packed-KV FP8 Q path can return all-zero logits.
+                # Preserve the quantized Q values while using the BF16 path.
+                if (
+                    use_lightop
+                    and c4_indexer_kv_cache.dtype == torch.uint8
+                    and q.dtype == torch.float8_e4m3fn
+                ):
+                    arch = torch.cuda.get_device_properties(q.device).gcnArchName
+                    if arch.split(":")[0] == "gfx92a":
+                        q = q.to(torch.bfloat16)
                 logits = fn(
                     q,
                     c4_indexer_kv_cache,
