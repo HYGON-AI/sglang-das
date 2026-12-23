@@ -2876,6 +2876,20 @@ def select_experts(
         topk_ids=recorder_topk_ids
     )
 
+    # HCU's fused top-k emits the sentinel id num_experts for a routing row whose
+    # logits are all-NaN/-inf; the MoE kernel then indexes one expert stride past
+    # the weight buffer and the device faults.  Clamp on device (no CPU sync).
+    #
+    # Only when no fused shared experts are appended: with them the sentinel lands
+    # on the first shared-expert slot, which is already a valid id, and the
+    # shared-expert columns (ids >= num_experts) must not be clamped.
+    if (
+        topk_ids is not None
+        and topk_ids.numel() > 0
+        and num_fused_shared_experts == 0
+    ):
+        topk_ids.clamp_(max=router_logits.shape[-1] - 1)
+
     # ===== TO BE REFACTORED ====
     if packed_topk is not None:
         return StandardTopKOutputPacked(
