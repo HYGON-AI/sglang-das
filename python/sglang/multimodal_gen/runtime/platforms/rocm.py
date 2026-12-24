@@ -129,6 +129,12 @@ class RocmPlatform(Platform):
         head_size: int,
         dtype: torch.dtype,
     ) -> str:
+        if selected_backend == AttentionBackendEnum.SPARGE_ATTN and is_hcu():
+            return (
+                "sglang.multimodal_gen.runtime.layers.attention.backends."
+                "sparge_attn.SpargeAttentionBackend"
+            )
+
         if selected_backend == AttentionBackendEnum.SAGE_ATTN and is_hcu():
             if _has_hcu_sage_attention():
                 return (
