@@ -56,6 +56,11 @@ from lightop import gemm_ops as quant_ops
 
 _is_cuda = is_cuda()
 _is_hcu = is_hcu()
+
+if _is_hcu:
+    from sglang.srt.layers.hcu_peak125 import install_bench_kernels
+
+    install_bench_kernels()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_cpu_arm64 = is_host_cpu_arm64()
