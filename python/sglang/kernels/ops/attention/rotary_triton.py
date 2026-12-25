@@ -20,7 +20,8 @@ def _triton_mrope_forward_fused(
     positions_stride,
     n_qh: tl.constexpr,
     n_kh: tl.constexpr,
-    hd: tl.constexpr,
+    q_head_stride,
+    k_head_stride,
     rd: tl.constexpr,
     pad_n_qh: tl.constexpr,
     pad_n_kh: tl.constexpr,
@@ -72,8 +73,14 @@ def _triton_mrope_forward_fused(
     cos_row = t_cos_row + h_cos_row + w_cos_row
     sin_row = t_sin_row + h_sin_row + w_sin_row
     if is_neox_style:
-        fhq = tl.arange(0, pad_n_qh)[:, None] * hd + tl.arange(0, pad_hd // 2)[None, :]
-        fhk = tl.arange(0, pad_n_kh)[:, None] * hd + tl.arange(0, pad_hd // 2)[None, :]
+        fhq = (
+            tl.arange(0, pad_n_qh)[:, None] * q_head_stride
+            + tl.arange(0, pad_hd // 2)[None, :]
+        )
+        fhk = (
+            tl.arange(0, pad_n_kh)[:, None] * k_head_stride
+            + tl.arange(0, pad_hd // 2)[None, :]
+        )
         fqm = (tl.arange(0, pad_n_qh)[:, None] < n_qh) & (
             tl.arange(0, pad_hd // 2)[None, :] < rd // 2
         )
@@ -91,8 +98,8 @@ def _triton_mrope_forward_fused(
         tl.store(k_ptr + fhk, k1 * cos_row - k2 * sin_row, mask=fkm)
         tl.store(k_ptr + shk, k2 * cos_row + k1 * sin_row, mask=fkm)
     else:
-        bq = tl.arange(0, pad_n_qh)[:, None] * hd
-        bk = tl.arange(0, pad_n_kh)[:, None] * hd
+        bq = tl.arange(0, pad_n_qh)[:, None] * q_head_stride
+        bk = tl.arange(0, pad_n_kh)[:, None] * k_head_stride
         ei = 2 * tl.arange(0, pad_hd // 2)[None, :]
         oi = ei + 1
         im = tl.arange(0, pad_hd // 2)[None, :] < (rd // 2)
@@ -108,6 +115,18 @@ def _triton_mrope_forward_fused(
         tl.store(k_ptr + bk + oi, ko * cos_row + ke * sin_row, mask=km)
 
 
+def _mrope_head_layout(x: torch.Tensor, head_size: int) -> tuple[int, int]:
+    """Return the head count and head stride for flattened or sliced MLA inputs."""
+    if x.stride(-1) == 1:
+        if x.ndim == 2 and x.shape[1] % head_size == 0:
+            return x.shape[1] // head_size, head_size
+        if x.ndim == 3 and x.shape[2] == head_size:
+            return x.shape[1], x.stride(1)
+    raise ValueError(
+        "Expected packed heads or a [tokens, heads, head_size] view with unit inner stride"
+    )
+
+
 def triton_mrope_fused(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -121,10 +140,11 @@ def triton_mrope_fused(
     is_neox_style: bool,
     axis_map: torch.Tensor,
 ) -> None:
-    num_tokens, n_q_dim = q.shape
-    n_k_dim = k.shape[1]
-    n_qh = n_q_dim // head_size
-    n_kh = n_k_dim // head_size
+    num_tokens = q.shape[0]
+    if k.shape[0] != num_tokens:
+        raise ValueError("Q and K must have the same number of tokens")
+    n_qh, q_head_stride = _mrope_head_layout(q, head_size)
+    n_kh, k_head_stride = _mrope_head_layout(k, head_size)
     pad_n_qh = triton.next_power_of_2(n_qh)
     pad_n_kh = triton.next_power_of_2(n_kh)
     pad_hd = triton.next_power_of_2(head_size)
@@ -138,7 +158,8 @@ def triton_mrope_fused(
         positions.stride(0),
         n_qh,
         n_kh,
-        head_size,
+        q_head_stride,
+        k_head_stride,
         rotary_dim,
         pad_n_qh,
         pad_n_kh,
