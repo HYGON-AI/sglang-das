@@ -177,11 +177,21 @@ def schedule_rows_supported(num_rows: int, rows_per_request: int = 1) -> bool:
 
 def get_paged_mqa_logits_schedule(
     context_lens: torch.Tensor, rows_per_request: int = 1
-) -> torch.Tensor:
+) -> Optional[torch.Tensor]:
     """Split-KV schedule ``[num_sms + 1, 2]`` int32 of (row, split) starts for the
     rows' ``context_lens`` (``[rows]`` or ``[rows, 1]``), split 256 positions.
     With ``rows_per_request > 1`` it is planned on the kernel's row pairs instead,
-    and only valid for paged_mqa_logits_fp4 called with the same value."""
+    and only valid for paged_mqa_logits_fp4 called with the same value.
+    Return None for native execution without a planner on gfx928."""
+    # gfx928 lacks the LightOp planner, but its native FP4 score op accepts None.
+    if (
+        _is_hcu
+        and getattr(
+            torch.cuda.get_device_properties(context_lens.device), "gcnArchName", ""
+        ).split(":")[0]
+        == "gfx928"
+    ):
+        return None
     op, attention = _lightop_modules()
     lens = _int32_lens(context_lens)
     if hasattr(op, "get_paged_mqa_logits_fp4_metadata"):
