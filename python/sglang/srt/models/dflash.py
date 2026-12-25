@@ -190,9 +190,12 @@ def _get_dflash_layer_attention_params(
     if layer_type == "sliding_attention":
         sliding_window_size = get_dflash_attention_sliding_window_size(config)
         assert sliding_window_size is not None
-        return sliding_window_size, _get_dflash_attention_type(
-            config, default=AttentionType.DECODER
-        )
+        draft_config = getattr(config, "dflash_config", None)
+        non_causal = getattr(config, "sliding_window_non_causal", None)
+        if non_causal is None and isinstance(draft_config, dict):
+            non_causal = draft_config.get("sliding_window_non_causal")
+        default = AttentionType.ENCODER_ONLY if non_causal else AttentionType.DECODER
+        return sliding_window_size, _get_dflash_attention_type(config, default=default)
     raise ValueError(
         f"Unsupported DFLASH draft layer type. layer_types[{layer_id}]={layer_type!r}."
     )
