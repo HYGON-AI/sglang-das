@@ -2654,6 +2654,13 @@ def _biased_grouped_topk_postprocess(
     )
 
 
+def _needs_lightop_topk_fallback(
+    num_experts: int, num_expert_group: int, topk: int
+) -> bool:
+    # LightOP has a single-group Top-16 kernel for 896 experts, but not 512.
+    return (num_experts, num_expert_group, topk) == (512, 1, 16)
+
+
 def biased_grouped_topk_gpu(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,
@@ -2857,7 +2864,9 @@ def biased_grouped_topk_gpu(
             True,
             apply_routed_scaling_factor_on_output,
         )
-    elif _use_lightop:
+    elif _use_lightop and not _needs_lightop_topk_fallback(
+        gating_output.shape[1], num_expert_group, topk
+    ):
         topk_weights, topk_ids = torch.ops.sglang.moe_fused_gate_hcu(
             gating_output,
             correction_bias,
