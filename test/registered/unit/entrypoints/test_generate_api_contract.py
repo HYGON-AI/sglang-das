@@ -115,6 +115,39 @@ class TestGenerateContract(CustomTestCase):
             )
         )
 
+    def test_routed_dp_rank_accepts_scalar_or_int_list(self):
+        """DP-attention startup warmup and batched /generate requests send
+        routed_dp_rank as a list of DP rank ints."""
+        for body in (
+            {"text": "hi", "routed_dp_rank": None},
+            {"text": "hi", "routed_dp_rank": 0},
+            {
+                "text": ["The capital city of France is"] * 8,
+                "sampling_params": {"temperature": 0, "max_new_tokens": 1},
+                "routed_dp_rank": list(range(8)),
+            },
+        ):
+            with self.subTest(body=body):
+                self.assertIsNone(generate_contract_error(body))
+
+        for bad_rank in (True, "0", [0, True], [[0]]):
+            with self.subTest(bad_rank=bad_rank):
+                error = generate_contract_error(
+                    {"text": "hi", "routed_dp_rank": bad_rank}
+                )
+                self.assertIsNotNone(error)
+
+        # Valid list routed_dp_rank must not suppress validation of other fields.
+        error = generate_contract_error(
+            {
+                "text": ["a", "b"],
+                "routed_dp_rank": [0, 1],
+                "sampling_params": {"temperatur": 1},  # codespell:ignore temperatur
+            }
+        )
+        self.assertIsNotNone(error)
+        self.assertIn("unknown field", error)
+
 
 class TestGenerateRouteGate(CustomTestCase):
     def test_route_checks_the_contract_and_serve_does_not(self):
