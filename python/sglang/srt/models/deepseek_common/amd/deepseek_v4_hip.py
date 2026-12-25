@@ -358,7 +358,18 @@ def fused_boundary_allowed(forward_batch, tail) -> bool:
 
 def hc_post(cfg, x, residual, post, comb) -> Optional[torch.Tensor]:
     """V4.1's gfx950 hc_post at 768-4096 rows: the split-H kernel with 2048-wide blocks,
-    whose ordinary stores preserve locality for the following mHC reader; None elsewhere."""
+    whose ordinary stores preserve locality for the following mHC reader.
+    On K100 AI, avoid the precompiled AITER path for V4.1's HC=4 shape."""
+    if (
+        _is_hcu
+        and cfg.mult == 4
+        and x.shape[1] == 5120
+        and torch.cuda.get_device_properties(x.device).gcnArchName.split(":")[0]
+        == "gfx928"
+    ):
+        if not x.shape[0]:
+            return torch.empty_like(residual)
+        return mhc_post_split_h(x, residual, post, comb, block_size=1024)
     if not (
         _is_gfx95_supported
         and cfg.pre_from_prev
