@@ -116,6 +116,7 @@ from sglang.srt.model_loader.weight_utils import (
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
     fastsafetensors_weights_iterator,
+    hy4_flash_expert_range,
     filter_duplicate_safetensors_files,
     filter_files_not_needed_for_inference,
     get_gguf_extra_tensor_names,
@@ -689,6 +690,26 @@ class DefaultModelLoader(BaseModelLoader):
                 )
                 use_multithread = False
 
+            expert_range = None
+            if (
+                not weight_loader_disable_mmap
+                and self.load_config.load_format != LoadFormat.FASTSAFETENSORS
+                and source.model_config is not None
+                and getattr(source.model_config.hf_config, "model_type", None)
+                == "hy_v4_flash"
+            ):
+                from sglang.srt.distributed.parallel_state import (
+                    get_moe_expert_parallel_rank,
+                    get_moe_expert_parallel_world_size,
+                )
+
+                expert_range = hy4_flash_expert_range(
+                    getattr(source.model_config.hf_text_config, "n_routed_experts", 0),
+                    get_moe_expert_parallel_world_size(),
+                    get_moe_expert_parallel_rank(),
+                    get_exec().moe,
+                )
+
             if self.load_config.load_format == LoadFormat.FASTSAFETENSORS:
                 enable_gds = extra_config.get("enable_gds", True)
                 weights_iterator = fastsafetensors_weights_iterator(
@@ -704,6 +725,7 @@ class DefaultModelLoader(BaseModelLoader):
                     ),
                     disable_mmap=weight_loader_disable_mmap,
                     prefetch=start_iterator_prefetch,
+                    expert_range=expert_range,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                 )
@@ -712,6 +734,7 @@ class DefaultModelLoader(BaseModelLoader):
                     hf_weights_files,
                     disable_mmap=weight_loader_disable_mmap,
                     prefetch=start_iterator_prefetch,
+                    expert_range=expert_range,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                 )
