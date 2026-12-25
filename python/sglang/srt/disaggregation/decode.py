@@ -3457,7 +3457,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             assert idx != -1
             # Reset so the next owner sees actual_room == 0 ("not yet written")
             # instead of the stale value, avoiding a false-positive mismatch.
-            self.metadata_buffers.bootstrap_room[idx] = 0
+            self.metadata_buffers.clear_bootstrap_room(idx)
             self.req_to_metadata_buffer_idx_allocator.free(idx)
             self._release_pd_hidden_rows(self.queue[i])
 
@@ -3482,7 +3482,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             self.staging_handler.unregister_decode_req(room)
         # release pre-allocated kv cache, but don't insert into the tree since it's failed
         release_kv_cache(decode_req.req, self.tree_cache, is_insert=False)
-        self.metadata_buffers.bootstrap_room[idx] = 0
+        self.metadata_buffers.clear_bootstrap_room(idx)
         self.req_to_metadata_buffer_idx_allocator.free(idx)
         decode_req.kv_receiver.kv_mgr.clear_deferred_abort_state(room)
         decode_req.kv_receiver.clear()
