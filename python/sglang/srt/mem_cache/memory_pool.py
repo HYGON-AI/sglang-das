@@ -5849,6 +5849,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
         skip_topk_layers: Optional[List[bool]] = None,
         indexer_layer_ids: Optional[Sequence[int]] = None,
         dcp_replicated: bool = False,
+        hy4_flash: bool = False,
     ):
         override_dim = (
             kv_cache_dim if kv_cache_dim != kv_lora_rank + qk_rope_head_dim else None
@@ -5927,7 +5928,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
         # num head == 1 and head dim == 128 for index_k in DSA
         assert index_head_dim == 128
         self.index_k_cache_mode = resolve_index_k_cache_mode(
-            dtype, page_size, index_head_dim
+            dtype, page_size, index_head_dim, hy4_flash=hy4_flash
         )
         self.use_fp8_index_k_cache = (
             self.index_k_cache_mode is IndexKCacheMode.FP8_SCALED

@@ -32,15 +32,18 @@ class IndexKCacheMode(str, Enum):
     INT8_SCALED = "int8_scaled"
 
 
-def is_hcu_gfx936() -> bool:
-    """Return whether the active HCU device is the validated INT8 target."""
+def _is_hcu_arch(arch: str) -> bool:
     if not is_hcu():
         return False
     try:
         gcn_arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
-        return "gfx936" in gcn_arch
+        return gcn_arch.split(":", 1)[0] == arch
     except Exception:
         return False
+
+
+def is_hcu_gfx936() -> bool:
+    return _is_hcu_arch("gfx936")
 
 
 def resolve_index_k_cache_mode(
@@ -51,9 +54,10 @@ def resolve_index_k_cache_mode(
     int8_enabled: Optional[bool] = None,
     hcu_device: Optional[bool] = None,
     gfx936_device: Optional[bool] = None,
+    hy4_flash: bool = False,
     native_fp8_supported: Optional[bool] = None,
 ) -> IndexKCacheMode:
-    """Resolve the index-K format and reject non-gfx936 INT8 opt-ins."""
+    """Resolve the index-K format for the selected attention backend."""
     if int8_enabled is None:
         int8_enabled = envs.SGLANG_DSA_HCU_INT8_INDEX_K_CACHE.get()
     if hcu_device is None:
@@ -62,10 +66,11 @@ def resolve_index_k_cache_mode(
         gfx936_device = is_hcu_gfx936()
 
     if int8_enabled:
-        if not hcu_device or not gfx936_device:
+        # The Hy4 Flash index pool uses the Triton path on K100 AI.
+        if not hcu_device or not (gfx936_device or (hy4_flash and _is_hcu_arch("gfx928"))):
             raise ValueError(
                 "SGLANG_DSA_HCU_INT8_INDEX_K_CACHE=1 is only supported on "
-                "HCU gfx936; gfx938 continues to use the native FP8 index-K cache."
+                "HCU gfx936 or Hy4 Flash on gfx928; gfx938 continues to use the native FP8 index-K cache."
             )
         if page_size != INDEX_K_PAGE_SIZE or index_head_dim != INDEX_K_HEAD_DIM:
             raise ValueError(

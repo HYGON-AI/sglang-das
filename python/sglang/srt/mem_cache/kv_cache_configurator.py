@@ -2217,6 +2217,8 @@ class KVCacheConfigurator:
             pool_kwargs["indexer_prefetch_layer_ids"] = full_indexer_layer_ids
         if not get_memory().enable_hisparse:
             pool_kwargs["indexer_layer_ids"] = indexer_layer_ids
+            if getattr(self.model_config.hf_config, "model_type", None) == "hy_v4_flash":
+                pool_kwargs["hy4_flash"] = True
         token_to_kv_pool = PoolCls(
             max_total_num_tokens,
             page_size=self.pool_page_size,

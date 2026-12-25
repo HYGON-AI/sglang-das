@@ -642,6 +642,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             kvc.kv_cache_dtype,
             kvc.page_size,
             index_head_dim,
+            hy4_flash=getattr(kvc.model_config.hf_config, "model_type", None) == "hy_v4_flash",
         )
         index_k_bytes = index_k_cache_bytes_per_token(cache_mode)
         if not _is_hcu:
