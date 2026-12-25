@@ -22,7 +22,7 @@ from sglang.srt.utils import get_bool_env_var, is_hcu
 # Same switch as fla/kda.py: gates KDA kernels provided by boltops.
 _USE_KDA_HCU = get_bool_env_var("SGLANG_KDA_USE_HCU_OP")
 
-if is_hcu():
+if is_hcu() and _USE_KDA_HCU:
     from boltops.fla.kda.triton import (
         chunk_kda_fwd_intra as chunk_kda_fwd_intra_hcu,
         recompute_w_u_fwd as recompute_w_u_fwd_hcu,
