@@ -682,7 +682,10 @@ class HiCacheFile(HiCacheStorage):
     def _read_page(self, pool_name: str, key: str, host_pool, page_offset: int) -> bool:
         """Read one page from storage into host_pool at page_offset."""
         storage_key = self._log_key(pool_name, key)
-        data_page = self.get(storage_key, host_pool.get_dummy_flat_data_page())
+        allocate = getattr(
+            host_pool, "get_file_read_page", host_pool.get_dummy_flat_data_page
+        )
+        data_page = self.get(storage_key, allocate())
         if data_page is None:
             return False
         host_pool.set_from_flat_data_page(page_offset, data_page)

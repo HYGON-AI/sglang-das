@@ -861,11 +861,18 @@ class MambaPoolHost(HostKVCache):
         return data_page.flatten() if flat else data_page
 
     def get_dummy_flat_data_page(self) -> torch.Tensor:
+        return self._allocate_flat_page(pin_memory=self.pin_memory)
+
+    def get_file_read_page(self) -> torch.Tensor:
+        # File reads stage on the CPU before copying into the actual host pool.
+        return self._allocate_flat_page(pin_memory=False)
+
+    def _allocate_flat_page(self, *, pin_memory: bool) -> torch.Tensor:
         return torch.zeros(
             self.page_size * self.size_per_token,
             dtype=torch.uint8,
             device=self.device,
-            pin_memory=self.pin_memory,
+            pin_memory=pin_memory,
         )
 
     def set_from_flat_data_page(
