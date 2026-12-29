@@ -3,6 +3,7 @@
 Opt in with --json-model-override-args '{"text_config":{"qwen38_flash_exact_topk":true}}'.
 """
 
+import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
@@ -11,6 +12,10 @@ import torch
 from sglang.kernels.ops.elementwise.fast_topk import fast_topk
 from sglang.srt.layers.attention.qsa import qsa_indexer as qsa
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.test.ci.ci_register import register_hcu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_hcu_ci(est_time=120, suite="stage-b-test-1-hcu-small")
 
 
 def time_us(fn):
@@ -108,9 +113,13 @@ def exercise(mode, replays):
     )
     config = NS(model_type="qwen4_exp_text")
     default = Selector(config)
+    config.qwen38_flash_exact_topk = False
+    assert not Selector(config)._exact_topk
     assert not default._exact_topk
     config.qwen38_flash_exact_topk = True
     target = Selector(config)
+    config.model_type = "other"
+    assert not Selector(config)._exact_topk
     assert target._exact_topk and not qsa._use_qwen38_topk(config, 2048)
 
     def run(layer):
@@ -174,13 +183,18 @@ def exercise(mode, replays):
         print(mode.name, before, "-> 0", n * (1 + replays))
 
 
+class TestQwen38Qsa(CustomTestCase):
+    def test_exact_topk(self):
+        torch.manual_seed(38)
+        with torch.cuda.stream(torch.cuda.Stream()):
+            boundaries()
+            for mode, replays in [
+                (ForwardMode.EXTEND, 328),
+                (ForwardMode.DECODE, 328),
+                (ForwardMode.TARGET_VERIFY, 327),
+            ]:
+                exercise(mode, replays)
+
+
 if __name__ == "__main__":
-    torch.manual_seed(38)
-    with torch.cuda.stream(torch.cuda.Stream()):
-        boundaries()
-        for mode, replays in [
-            (ForwardMode.EXTEND, 328),
-            (ForwardMode.DECODE, 328),
-            (ForwardMode.TARGET_VERIFY, 327),
-        ]:
-            exercise(mode, replays)
+    unittest.main()
