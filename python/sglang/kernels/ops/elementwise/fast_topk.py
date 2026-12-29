@@ -68,3 +68,15 @@ def fast_topk(
     module = _jit_fast_topk_module(topk)
     module.fast_topk(score, row_starts, indices, lengths)
     return indices
+
+
+@cache_once
+def _qwen38_topk_module() -> Module:
+    """Separate specialization for Qwen3.8-Flash QSA. Keep shared callers unchanged."""
+    args = make_cpp_args(512, is_arch_support_pdl(), True)
+    return load_jit(
+        "qwen38_fast_topk",
+        *args,
+        cuda_files=["elementwise/fast_topk.cuh"],
+        cuda_wrappers=[("fast_topk", f"FastTopKKernel<{args}>::run")],
+    )

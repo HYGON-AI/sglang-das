@@ -41,6 +41,25 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
     return min(rows, max_padded_rows)
 
 
+def _use_qwen38_topk(config, block_topk):
+    return (
+        is_hip()
+        and block_topk == 512
+        and getattr(config, "qwen38_flash_exact_topk", False) is True
+        and getattr(config, "model_type", None) == "qwen4_exp_text"
+    )
+
+
+def _qwen38_topk(logits, starts, lengths):
+    from sglang.kernels.ops.elementwise.fast_topk import _qwen38_topk_module
+
+    starts = starts.to(dtype=torch.int32, device=logits.device)
+    lengths = lengths.to(dtype=torch.int32, device=logits.device)
+    indices = logits.new_empty((logits.shape[0], 512), dtype=torch.int32)
+    _qwen38_topk_module().fast_topk(logits, starts, indices, lengths)
+    return indices
+
+
 class QSAIndexer(MultiPlatformOp):
     """Config-driven fused-QK, weight-free sparse-attention indexer."""
 
@@ -61,6 +80,7 @@ class QSAIndexer(MultiPlatformOp):
         self.token_topk = int(config.indexer_budget)
         self.compress_ratio = int(config.indexer_compress_ratio)
         self.block_topk = self.token_topk // self.compress_ratio
+        self._exact_topk = _use_qwen38_topk(config, self.block_topk)
         if rotary_emb is None:
             raise ValueError("QSAIndexer must reuse its Qwen4-Exp attention RoPE")
         self.rotary_emb = rotary_emb
@@ -519,12 +539,19 @@ class QSAIndexer(MultiPlatformOp):
                     row_starts[chunk_slice],
                     row_ends[chunk_slice],
                 )
-                block_indices = qsa_fast_topk(
-                    logits,
-                    row_starts[chunk_slice],
-                    row_ends[chunk_slice],
-                    topk=self.block_topk,
-                )
+                if getattr(self, "_exact_topk", False) and logits.is_cuda:
+                    block_indices = _qwen38_topk(
+                        logits,
+                        row_starts[chunk_slice],
+                        row_ends[chunk_slice] - row_starts[chunk_slice],
+                    )
+                else:
+                    block_indices = qsa_fast_topk(
+                        logits,
+                        row_starts[chunk_slice],
+                        row_ends[chunk_slice],
+                        topk=self.block_topk,
+                    )
             selected = expand_qsa_block_indices(
                 block_indices,
                 query_positions[chunk_slice],
@@ -555,7 +582,11 @@ class QSAIndexer(MultiPlatformOp):
             max_model_len,
             k_cache_fp8=k_cache_fp8,
         )
-        if logits.is_cuda and self.block_topk == 512:
+        if getattr(self, "_exact_topk", False) and logits.is_cuda:
+            block_indices = _qwen38_topk(
+                logits, torch.zeros_like(compressed_lengths), compressed_lengths
+            )
+        elif logits.is_cuda and self.block_topk == 512:
             # Decode rows start at zero, so lengths are the compressed lengths
             # themselves; calling the JIT kernel directly skips the zeros_like
             # fill + subtract of the generic path.
