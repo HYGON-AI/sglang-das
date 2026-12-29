@@ -30,7 +30,6 @@ from sglang.srt.managers.schedule_batch import (
     mamba_lazy_spec_in_window,
 )
 from sglang.srt.mem_cache.common import (
-    free_swa_out_of_window_slots,
     checkpoint_kv_cache,
     release_kv_cache,
 )
@@ -187,16 +186,17 @@ class SchedulerBatchResultProcessor:
 
         # process_batch_result_prebuilt() runs before the first real decode
         # forward and the batch still references request-owned prompt pages via
-        # out_cache_loc. Insert only after a decode forward completes. For DSV4
-        # we donate the prompt pages to radix cache; protect the prompt snapshot
-        # before insertion so the generic overlap path does not free those pages
-        # again, and later request release skips the donated prefix. Keep the key
-        # bounded to the prefill-committed prompt snapshot so MTP accepted/draft
-        # deltas never enter the tree.
+        # out_cache_loc. Insert only after a decode forward completes. Keep the
+        # key bounded to the prefill-committed prompt snapshot so MTP
+        # accepted/draft deltas never enter the tree, and donate only whole
+        # pages strictly outside the live sliding window.
         req.dsv4_decode_radix_cache_prompt_once = False
-        req.allow_radix_cache_insert_once = True
+        if not req.kv.holds_kv or getattr(self.tree_cache, "disable", False):
+            return
+
         prompt_len = getattr(req, "dsv4_decode_radix_cache_prompt_len", None)
         if prompt_len is None:
+            req.allow_radix_cache_insert_once = True
             checkpoint_kv_cache(req, self.tree_cache)
             return
 
@@ -217,60 +217,72 @@ class SchedulerBatchResultProcessor:
             ).page_aligned(page_size)
         )
         if radix_key_len <= 0:
-            req.allow_radix_cache_insert_once = False
             return
 
-        old_cache_protected_len = req.kv.cache_protected_len
-        old_swa_evicted_seqlen = req.kv.get_evicted_seqlen(ComponentType.SWA)
-        old_force_leaf_creation = getattr(req, "force_radix_leaf_creation", False)
+        window_size = getattr(self.tree_cache, "swa_retain_window", None)
+        if window_size is None:
+            window_size = getattr(self.model_config, "sliding_window_size", 0)
+        window_size = int(window_size or 0)
 
-        # DSV4 prompt donation only needs a full-attention radix leaf. Mark the
-        # whole donated key as SWA-evicted so the SWA component stays tombstoned,
-        # but force full leaf creation so later matches can reuse the full prefix.
-        # Do not pre-protect the whole radix key here: when the prefix already
-        # exists, the generic overlap path must free this request's duplicate
-        # prompt pages and repoint it to the existing radix leaf.
-        req.kv.set_evicted_seqlen(ComponentType.SWA, radix_key_len)
+        if window_size > 0:
+            # Donate only whole pages strictly outside the active SWA window
+            # relative to the last committed prompt token (`prompt_len - 1`).
+            # Donating a page that still intersects the live window would
+            # either free active SWA slots or repoint req_to_token to an
+            # SWA-tombstoned tree leaf (reading slot 0 during decode).
+            safe_dead_swa_end = (
+                max(0, prompt_len - 1 - window_size) // page_size
+            ) * page_size
+            retain_floor = self.tree_cache.swa_retain_floor(req)
+            if retain_floor is not None:
+                safe_dead_swa_end = min(
+                    safe_dead_swa_end,
+                    (max(0, retain_floor) // page_size) * page_size,
+                )
+            safe_donate_len = min(radix_key_len, safe_dead_swa_end)
+        else:
+            safe_donate_len = radix_key_len
+
+        old_cache_protected_len = req.kv.cache_protected_len
+        if safe_donate_len <= old_cache_protected_len:
+            return
+
+        # Never fabricate swa_evicted_seqlen: actually release the SWA peers in
+        # [swa_free_start, safe_donate_len) and advance the watermark
+        # monotonically before inserting into the tree. This preserves both the
+        # _SWA_PEER_RELEASED contract on warm overlap (FreeDeviceKVFullOnly)
+        # and zero ownerless SWA slots on cold insert.
+        if window_size > 0 and hasattr(
+            self.token_to_kv_pool_allocator, "free_swa_segment"
+        ):
+            old_swa_evicted_seqlen = req.kv.get_evicted_seqlen(ComponentType.SWA)
+            swa_free_start = max(old_swa_evicted_seqlen, old_cache_protected_len)
+            if safe_donate_len > swa_free_start:
+                free_slots = self.req_to_token_pool.req_to_token[
+                    req.kv.req_pool_idx, swa_free_start:safe_donate_len
+                ]
+                self.token_to_kv_pool_allocator.free_swa_segment(
+                    free_slots, start_pos=swa_free_start
+                )
+                req.kv.set_evicted_seqlen(ComponentType.SWA, safe_donate_len)
+
+        # An EAGLE bigram key of length `safe_donate_len` spans
+        # `safe_donate_len + 1` raw tokens.
+        checkpoint_up_to = safe_donate_len + int(is_eagle)
+        old_force_leaf_creation = getattr(req, "force_radix_leaf_creation", False)
         req.force_radix_leaf_creation = True
         try:
-            checkpoint_kv_cache(req, self.tree_cache)
-            # The donated leaf is full-only, so this request's SWA tail is
-            # private and looks free to release outright. It is not: the request
-            # keeps decoding and its sliding window still reaches back into the
-            # donated range, so an untracked free hands live slots to another
-            # request (silent wrong tokens) while leaving the rest unaccounted
-            # for (pool leak). Use the tracked window-aware helper, which stops
-            # at max(window, page) and records swa_evicted_seqlen so the
-            # end-of-request path releases the remainder.
-            window_size = int(
-                getattr(self.model_config, "sliding_window_size", 0) or 0
-            )
-            if window_size > 0 and prompt_len > 0:
-                free_swa_out_of_window_slots(
-                    req,
-                    prompt_len - 1,
-                    sliding_window_size=window_size,
-                    page_size=page_size,
-                    req_to_token_pool=self.req_to_token_pool,
-                    token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
-                    retain_floor=self.tree_cache.swa_retain_floor(req),
-                )
-            # The tree keeps the donated full pages but tombstones their SWA,
-            # so no owner remains for the SWA under [0, radix_key_len). Hand the
-            # range to release_kv_cache, which runs after the last decode step.
-            req.dsv4_donated_swa_len = max(
-                int(getattr(req, "dsv4_donated_swa_len", 0) or 0), radix_key_len
-            )
+            self.tree_cache.checkpoint(req, up_to=checkpoint_up_to)
             if envs.SGLANG_DEBUG_DSV4_DECODE_RADIX_TRANSFER.get():
                 logger.info(
                     "DSV4 decode radix prompt inserted: rid=%s "
-                    "prompt_len=%d radix_key_len=%d",
+                    "prompt_len=%d radix_key_len=%d safe_donate_len=%d",
                     req.rid,
                     prompt_len,
                     radix_key_len,
+                    safe_donate_len,
                 )
         finally:
-            req.kv.set_evicted_seqlen(ComponentType.SWA, old_swa_evicted_seqlen)
             req.force_radix_leaf_creation = old_force_leaf_creation
             if req.kv.cache_protected_len < old_cache_protected_len:
                 req.kv.cache_protected_len = old_cache_protected_len
