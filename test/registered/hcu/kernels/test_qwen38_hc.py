@@ -5,6 +5,7 @@ Use synthetic normalized inputs and weights. Compare against FP64 before
 rounding and check identical rows across neighbor changes and graph replay.
 """
 
+import unittest
 from types import SimpleNamespace
 
 import torch
@@ -12,6 +13,10 @@ import torch
 from sglang.srt.layers.hc_mix_triton import fused_hc_mix, fused_hc_mix_supported
 from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
 from sglang.srt.models.qwen4_exp import _gated_residual_cls
+from sglang.test.ci.ci_register import register_hcu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_hcu_ci(est_time=120, suite="stage-b-test-1-hcu-small")
 
 
 def sample(*shape, scale=1.0):
@@ -131,15 +136,20 @@ def check(enabled, inputs, down, up, ref):
         assert not any(changed + neighbor)
 
 
+class TestQwen38Hc(CustomTestCase):
+    def test_ordered_hc(self):
+        assert torch.version.hip
+        torch.manual_seed(38)
+        inputs = sample(3, 16, 10240)
+        inputs[1, 0].copy_(inputs[0, 0])
+        down = sample(320, 10240, scale=0.04)
+        up = sample(10240, 320, scale=0.05)
+        ref = reference(inputs, down, up)
+        with torch.no_grad(), torch.cuda.stream(torch.cuda.Stream()):
+            x, d, u = inputs.cuda(), down.cuda(), up.cuda()
+            for enabled in (False, True):
+                check(enabled, x, d, u, ref)
+
+
 if __name__ == "__main__":
-    assert torch.version.hip
-    torch.manual_seed(38)
-    inputs = sample(3, 16, 10240)
-    inputs[1, 0].copy_(inputs[0, 0])
-    down = sample(320, 10240, scale=0.04)
-    up = sample(10240, 320, scale=0.05)
-    ref = reference(inputs, down, up)
-    with torch.no_grad(), torch.cuda.stream(torch.cuda.Stream()):
-        x, d, u = inputs.cuda(), down.cuda(), up.cuda()
-        for enabled in (False, True):
-            check(enabled, x, d, u, ref)
+    unittest.main()

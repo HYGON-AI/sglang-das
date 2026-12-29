@@ -1,6 +1,5 @@
 """Ordered small-batch HC mix for the Qwen3.8-Flash HIP opt-in."""
 
-import torch
 import triton
 import triton.language as tl
 
