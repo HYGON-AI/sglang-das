@@ -4,9 +4,12 @@ For Qwen3.8-Flash only, opt in via
 --json-model-override-args '{"text_config":{"qwen38_flash_empty_verify":true}}'.
 Exercise the actual fused QK preparation, with synthetic projections and
 stand-ins for attention, HC and distributed operations. No scheduler required.
+
+See test_qwen38_empty.md for deployment and reproduction.
 """
 
 import os
+import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
@@ -14,6 +17,11 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.models import qwen4_exp as model
+from sglang.test.ci.ci_register import register_hcu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_hcu_ci(est_time=120, suite="stage-b-test-1-hcu-small")
+
 
 Mode = model.ForwardMode
 
@@ -59,7 +67,7 @@ class LocalLayer(model.Qwen4ExpAttentionDecoderLayer):
 
 def main():
     assert torch.version.hip
-    distributed = "LOCAL_RANK" in os.environ
+    distributed = int(os.environ.get("WORLD_SIZE", "1")) == 8
     if distributed:
         torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
         dist.init_process_group("nccl")
@@ -187,5 +195,10 @@ def main():
             dist.destroy_process_group()
 
 
+class TestQwen38Empty(CustomTestCase):
+    def test_empty_verify(self):
+        main()
+
+
 if __name__ == "__main__":
-    main()
+    unittest.main()
