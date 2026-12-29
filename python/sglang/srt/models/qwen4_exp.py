@@ -1949,6 +1949,19 @@ class Qwen4ExpPLELayer(nn.Module):
         return _pad_token_rows(output, batch.physical_tokens)
 
 
+def _gated_residual_cls(config):
+    if (
+        torch.version.hip is not None
+        and getattr(config, "qwen38_flash_ordered_hc", False) is True
+        and config.model_type == "qwen4_exp_text"
+        and (config.hc_count, config.hidden_size, config.hc_lowrank) == (4, 2560, 320)
+    ):
+        from sglang.srt.layers.qwen38_hc import Qwen38GatedResidual
+
+        return Qwen38GatedResidual
+    return GatedResidual
+
+
 class Qwen4ExpLayerExtensionMixin:
     def _init_qwen4_exp_layer_extensions(
         self,
@@ -1993,12 +2006,13 @@ class Qwen4ExpLayerExtensionMixin:
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
         )
-        self.attn_hyper_connection = GatedResidual(
+        residual_cls = _gated_residual_cls(config)
+        self.attn_hyper_connection = residual_cls(
             hc_config,
             use_mix=True,
             use_combine=True,
         )
-        self.mlp_hyper_connection = GatedResidual(
+        self.mlp_hyper_connection = residual_cls(
             hc_config,
             use_mix=True,
             use_combine=True,
@@ -2372,7 +2386,9 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
         )
-        self.hyper_connection_mixer = GatedResidual(hc_config, use_combine=False)
+        self.hyper_connection_mixer = _gated_residual_cls(config)(
+            hc_config, use_combine=False
+        )
 
     def forward(
         self,
