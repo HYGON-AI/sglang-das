@@ -2314,7 +2314,21 @@ class Qwen4ExpAttentionDecoderLayer(
             ple_batch=kwargs.get("ple_batch"),
         )
 
-        if not forward_batch.forward_mode.is_idle():
+        # An empty local verify shard cannot infer the fused gate's view(0, -1).
+        # Skip only local attention. The MLP boundary still synchronizes peers.
+        mode = forward_batch.forward_mode
+        empty_verify = (
+            torch.version.hip is not None
+            and hidden_states.shape[0] == 0
+            and mode.is_target_verify()
+            and getattr(self.config, "qwen38_flash_empty_verify", False) is True
+            and self.config.model_type == "qwen4_exp_text"
+            and self.attn_tp_size == 1
+            and get_parallel().attn_cp_size == 1
+            and get_parallel().attn_dcp_size == 1
+            and not get_attn_tp_context().input_scattered
+        )
+        if not mode.is_idle() and not empty_verify:
             hidden_states = self.self_attention(
                 positions=positions,
                 hidden_states=hidden_states,
