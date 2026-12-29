@@ -54,7 +54,7 @@ SGL_DEVICE void naive_topk(
 }
 
 // Radix-select top-k. Assumes length > kTopK (checked by the caller).
-template <int kTopK>
+template <int kTopK, bool kExactOverflow>
 SGL_DEVICE void radix_select_topk(
     const float* __restrict__ input, int* __restrict__ index, int row_start, int length) {
   int topk = kTopK;
@@ -110,6 +110,53 @@ SGL_DEVICE void radix_select_topk(
 
   const auto threshold_bin = s_threshold_bin_id;
   topk -= s_histogram[threshold_bin + 1];
+
+  if constexpr (kExactOverflow) {
+    // A coarse bin can contain the entire row. If the cutoff bin won't
+    // fit, find the kth FP32 key from all scores, one byte at a time.
+    // All threads take the same branch before writing any candidates.
+    const int bin_size = s_histogram[threshold_bin] - s_histogram[threshold_bin + 1];
+    if (topk > 0 && bin_size > int(SMEM_INPUT_SIZE)) {
+      uint32_t prefix = 0;
+      uint32_t mask = 0;
+      int remaining = kTopK;
+      for (int shift = 24; shift >= 0; shift -= 8) {
+        __syncthreads();
+        if (tx <= RADIX) s_histogram[tx] = 0;
+        __syncthreads();
+        for (int i = tx; i < length; i += BLOCK_SIZE) {
+          const auto key = convert_to_uint32(input[row_start + i]);
+          if ((key & mask) == prefix) {
+            ::atomicAdd(&s_histogram[(key >> shift) & 255u], 1);
+          }
+        }
+        __syncthreads();
+        run_cumsum();
+        if (tx < RADIX && s_histogram[tx] >= remaining && s_histogram[tx + 1] < remaining) {
+          s_threshold_bin_id = tx;
+        }
+        __syncthreads();
+        const auto byte = s_threshold_bin_id;
+        remaining -= s_histogram[byte + 1];
+        prefix |= uint32_t(byte) << shift;
+        mask |= 255u << shift;
+      }
+
+      // Strict winners occupy the front. Equal keys race only for the
+      // remaining tail slots, preserving the unspecified tie order.
+      for (int i = tx; i < length; i += BLOCK_SIZE) {
+        const auto key = convert_to_uint32(input[row_start + i]);
+        if (key > prefix) {
+          index[::atomicAdd(&s_counter, 1)] = i;
+        } else if (key == prefix) {
+          const int slot = ::atomicAdd(&s_num_input[0], 1);
+          if (slot < remaining) index[kTopK - 1 - slot] = i;
+        }
+      }
+      __syncthreads();
+      return;
+    }
+  }
 
   if (topk == 0) {
     for (int idx = tx; idx < length; idx += BLOCK_SIZE) {
@@ -220,7 +267,7 @@ SGL_DEVICE void radix_select_topk(
   }
 }
 
-template <int kTopK, bool kUsePDL>
+template <int kTopK, bool kUsePDL, bool kExactOverflow = false>
 __global__ __launch_bounds__(fast_topk_detail::kThreadsPerBlock) void fast_topk_kernel(
     const fast_topk_detail::FastTopKParams __grid_constant__ params) {
   using namespace fast_topk_detail;
@@ -234,7 +281,7 @@ __global__ __launch_bounds__(fast_topk_detail::kThreadsPerBlock) void fast_topk_
   if (length <= kTopK) {
     naive_topk<kTopK>(score, indice, length);
   } else {
-    radix_select_topk<kTopK>(score, indice, row_start, length);
+    radix_select_topk<kTopK, kExactOverflow>(score, indice, row_start, length);
   }
 
   device::PDLTriggerSecondary<kUsePDL>();
@@ -250,9 +297,9 @@ __global__ __launch_bounds__(fast_topk_detail::kThreadsPerBlock) void fast_topk_
  * indices (relative to row_starts[b]) into indices[b]. Unfilled slots are
  * -1 when lengths[b] < kTopK.
  */
-template <int kTopK, bool kUsePDL>
+template <int kTopK, bool kUsePDL, bool kExactOverflow = false>
 struct FastTopKKernel {
-  static constexpr auto kernel = fast_topk_detail::fast_topk_kernel<kTopK, kUsePDL>;
+  static constexpr auto kernel = fast_topk_detail::fast_topk_kernel<kTopK, kUsePDL, kExactOverflow>;
 
   static void
   run(const tvm::ffi::TensorView score,
