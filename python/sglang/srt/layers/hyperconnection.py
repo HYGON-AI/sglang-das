@@ -115,6 +115,8 @@ class HyperConnectionBase(nn.Module):
 
 
 class GatedResidual(HyperConnectionBase):
+    _fused_mix = staticmethod(fused_hc_mix)
+
     def __init__(
         self,
         config: HyperConnectionConfig,
@@ -271,7 +273,7 @@ class GatedResidual(HyperConnectionBase):
             self.input_mix_weight_down.weight,
             self.input_mix_weight_up.weight,
         ):
-            mixed_input = fused_hc_mix(
+            mixed_input = self._fused_mix(
                 hyper_input_normed,
                 self.input_mix_weight_down.weight,
                 self.input_mix_weight_up.weight,
