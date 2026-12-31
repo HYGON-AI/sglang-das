@@ -358,7 +358,14 @@ FP4_GEMM_RUNNER_BACKEND_CHOICES = [
     "marlin",
 ]
 
-BF16_GEMM_BACKEND_CHOICES = ["auto", "cutedsl", "gemv", "torch", "boltops-gluon", "boltops-auto"]
+BF16_GEMM_BACKEND_CHOICES = [
+    "auto",
+    "cutedsl",
+    "gemv",
+    "torch",
+    "boltops-gluon",
+    "boltops-auto",
+]
 
 RADIX_EVICTION_POLICY_CHOICES = ["lru", "lfu", "slru", "priority"]
 RETRACTION_POLICY_CHOICES = ["length", "priority"]
@@ -6554,9 +6561,7 @@ class ServerArgs:
         if not model_arch.startswith("GlmMoeDsaForCausalLM"):
             return
 
-        graph_limit = get_int_env_var(
-            "SGLANG_HCU_MLA_DECODE_TP_SHARD_GRAPH_LIMIT", 16
-        )
+        graph_limit = get_int_env_var("SGLANG_HCU_MLA_DECODE_TP_SHARD_GRAPH_LIMIT", 16)
         if graph_limit <= 0:
             raise ValueError(
                 "SGLANG_HCU_MLA_DECODE_TP_SHARD_GRAPH_LIMIT must be positive"

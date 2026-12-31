@@ -61,9 +61,7 @@ _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_xpu = is_xpu()
 _is_hcu = is_hcu()
-_use_shb_aiter_add_rmsnorm = (
-    envs.SGLANG_SHB_AITER_ADD_RMSNORM.get() and is_gfx946()
-)
+_use_shb_aiter_add_rmsnorm = envs.SGLANG_SHB_AITER_ADD_RMSNORM.get() and is_gfx946()
 if _use_shb_aiter_add_rmsnorm:
     from aiter import add_rmsnorm as _aiter_gemma_add_rmsnorm
     from aiter import rmsnorm2d_fwd_with_add as _aiter_add_rmsnorm

@@ -1441,8 +1441,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         shared_read_ends = self._resolve_shared_read_ends(
             attn_backend, forward_batch.forward_mode
         )
-        with timer_ctx, self.backend.replay_session(), forward_context(
-            ForwardContext(attn_backend=attn_backend)
+        with (
+            timer_ctx,
+            self.backend.replay_session(),
+            forward_context(ForwardContext(attn_backend=attn_backend)),
         ):
             self.load_batch(forward_batch, pp_proxy_tensors)
             if envs.SGLANG_LOG_DECODE_GRAPH_KEY.get():

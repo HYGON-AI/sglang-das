@@ -85,9 +85,7 @@ elif is_cpu():
 
 gdn_causal_conv1d_fn = causal_conv1d_fn
 gdn_causal_conv1d_update = causal_conv1d_update
-_use_boltops_causal_conv1d = (
-    envs.SGLANG_USE_BOLTOPS_CAUSAL_CONV1D.get() and is_gfx946()
-)
+_use_boltops_causal_conv1d = envs.SGLANG_USE_BOLTOPS_CAUSAL_CONV1D.get() and is_gfx946()
 if _use_boltops_causal_conv1d:
     try:
         from boltops.generic import causal_conv1d_fn as boltops_causal_conv1d_fn

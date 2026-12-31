@@ -938,7 +938,9 @@ class LogitsProcessor(nn.Module):
                     )
 
                     if get_bf16_gemm_backend() == Bf16GemmBackend.BOLTOPS_AUTO:
-                        from sglang.srt.layers.quantization.boltops_gluon import boltops_linear
+                        from sglang.srt.layers.quantization.boltops_gluon import (
+                            boltops_linear,
+                        )
 
                         result = boltops_linear(x, lm_head.weight)
                         if result is not None:

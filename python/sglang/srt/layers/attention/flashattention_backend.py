@@ -65,11 +65,14 @@ _kv_layout_hcu_fa = get_bool_env_var("SGLANG_KV_LAYOUT_HCU_FA", default="true")
 
 _is_hcu = is_hcu()
 
+
 def is_nmz_fp8(dtype: torch.dtype) -> bool:
     if is_hcu():
         props = torch.cuda.get_device_properties(0)
         gcn_arch = getattr(props, "gcnArchName", "")
-        if "gfx938" in gcn_arch and (dtype == torch.float8_e4m3fn or dtype == torch.float8_e5m2):
+        if "gfx938" in gcn_arch and (
+            dtype == torch.float8_e4m3fn or dtype == torch.float8_e5m2
+        ):
             return True
     return False
 
@@ -233,9 +236,7 @@ class FlashAttentionBackend(AttentionBackend):
             kv_pool = kv_pool.full_kv_pool
         self.use_hnd = bool(getattr(kv_pool, "use_hnd", False))
         self._use_hcu_bhsd = is_hcu() and self.use_hnd
-        self._use_hcu_legacy_layout = (
-            _is_hcu and _kv_layout_hcu_fa and not self.use_hnd
-        )
+        self._use_hcu_legacy_layout = _is_hcu and _kv_layout_hcu_fa and not self.use_hnd
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
         self.kv_cache_dtype = model_runner.kv_cache_dtype
         self.kv_cache_dtype_str = model_runner.kv_cache_dtype_str
@@ -1674,22 +1675,16 @@ class FlashAttentionBackend(AttentionBackend):
                     softcap=layer.logit_cap,
                     window_size=window_size,
                     q_descale=(
-                        fa_k_descale
-                        if self.kv_cache_dtype_str != "auto"
-                        else None
+                        fa_k_descale if self.kv_cache_dtype_str != "auto" else None
                     ),
                     k_descale=(
-                        fa_k_descale
-                        if self.kv_cache_dtype_str != "auto"
-                        else None
+                        fa_k_descale if self.kv_cache_dtype_str != "auto" else None
                     ),
                     v_descale=(
-                        fa_v_descale
-                        if self.kv_cache_dtype_str != "auto"
-                        else None
+                        fa_v_descale if self.kv_cache_dtype_str != "auto" else None
                     ),
                     return_softmax_lse=use_cascade_attn,
-                    s_aux=kwargs.get('sinks', None)
+                    s_aux=kwargs.get("sinks", None),
                 )
             else:
                 # SP (hy3_sp / minimax_opt) shards the sequence across TP ranks and
@@ -1827,8 +1822,16 @@ class FlashAttentionBackend(AttentionBackend):
                         if not forward_batch.mha_one_shot
                         else metadata.max_seq_len_k
                     )
-                    k = k.to(self.kv_cache_dtype) if is_nmz_fp8(self.kv_cache_dtype) else k
-                    v = v.to(self.kv_cache_dtype) if is_nmz_fp8(self.kv_cache_dtype) else v
+                    k = (
+                        k.to(self.kv_cache_dtype)
+                        if is_nmz_fp8(self.kv_cache_dtype)
+                        else k
+                    )
+                    v = (
+                        v.to(self.kv_cache_dtype)
+                        if is_nmz_fp8(self.kv_cache_dtype)
+                        else v
+                    )
                     output = flash_attn_varlen_func(
                         q=q.view(-1, layer.tp_q_head_num, layer.head_dim),
                         k=k.view(-1, layer.tp_k_head_num, layer.head_dim),
@@ -2260,22 +2263,16 @@ class FlashAttentionBackend(AttentionBackend):
                         softcap=layer.logit_cap,
                         window_size=window_size,
                         q_descale=(
-                        fa_k_descale
-                            if self.kv_cache_dtype_str != "auto"
-                            else None
+                            fa_k_descale if self.kv_cache_dtype_str != "auto" else None
                         ),
                         k_descale=(
-                            fa_k_descale
-                            if self.kv_cache_dtype_str != "auto"
-                            else None
+                            fa_k_descale if self.kv_cache_dtype_str != "auto" else None
                         ),
                         v_descale=(
-                            fa_v_descale
-                            if self.kv_cache_dtype_str != "auto"
-                            else None
+                            fa_v_descale if self.kv_cache_dtype_str != "auto" else None
                         ),
                         return_softmax_lse=use_cascade_attn,
-                        s_aux=kwargs.get('sinks', None)
+                        s_aux=kwargs.get("sinks", None),
                     )
                 else:
                     native_fp8_descales = self._native_fp8_descales(layer)
@@ -2344,11 +2341,7 @@ class FlashAttentionBackend(AttentionBackend):
                                 return_softmax_lse=True,
                                 num_splits=self.num_splits,
                                 ver=self.fa_impl_ver,
-                                **(
-                                    {"layout": "bhsd"}
-                                    if self._use_hcu_bhsd
-                                    else {}
-                                ),
+                                **({"layout": "bhsd"} if self._use_hcu_bhsd else {}),
                                 **kwargs,
                             )
                         )

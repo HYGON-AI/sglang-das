@@ -345,9 +345,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         # use_intel_amx_backend() reads a layer attr that is set only in
         # process_weights_after_loading, too late for this decision.
         self.use_fused_gate = (
-            self.shared_expert_gate is not None
-            and not _gate_uses_amx
-            and not is_npu()
+            self.shared_expert_gate is not None and not _gate_uses_amx and not is_npu()
         )
         _needs_hidden_after_experts = self.use_fused_gate and (
             config.shared_expert_intermediate_size > 0
