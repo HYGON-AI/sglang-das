@@ -78,6 +78,27 @@ def make_runner(
     )
 
 
+class TestHcuGDNBackendPolicy(unittest.TestCase):
+    def test_prefill_and_decode_share_one_adapter(self):
+        hcu = LinearAttnKernelBackend.HCU_LINEAR_ATTN
+        with patch(
+            "sglang.srt.layers.attention.linear.kernels.gdn_hcu.HcuLinearGDNKernel"
+        ) as adapter:
+            dispatcher = GDNKernelDispatcher(hcu, hcu)
+        adapter.assert_called_once_with()
+        self.assertIs(dispatcher.extend_kernel, adapter.return_value)
+        self.assertIs(dispatcher.decode_kernel, dispatcher.extend_kernel)
+
+    def test_mixed_or_speculative_backends_are_rejected(self):
+        hcu = LinearAttnKernelBackend.HCU_LINEAR_ATTN
+        triton = LinearAttnKernelBackend.TRITON
+        for decode, prefill in ((triton, hcu), (hcu, triton)):
+            with self.assertRaisesRegex(ValueError, "matching prefill and decode"):
+                GDNKernelDispatcher(decode, prefill)
+        with self.assertRaisesRegex(ValueError, "speculative verification"):
+            GDNKernelDispatcher(hcu, hcu, verify_backend=hcu)
+
+
 class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
     def apply_policy(
         self,
@@ -228,6 +249,9 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
 
     def test_decode_tracking_without_h_source_skips_checkpoint_plan(self):
         backend = object.__new__(GDNAttnBackend)
+        # This FlashInfer fixture bypasses the backend constructor.
+        backend._hcu_gdn = None
+        backend._enable_boltops_fused_decode = False
         backend.device = "cpu"
         backend.kernel_dispatcher = SimpleNamespace(extend_uses_state_checkpoints=True)
         metadata = SimpleNamespace(has_mamba_track_mask=True, track_ssm_h_src=None)
