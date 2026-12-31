@@ -290,6 +290,12 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         last_loc: torch.Tensor,  # last_loc for full layers
     ):
         assert self.page_size > 1
+        # Both pools must succeed together; check before either consumes pages.
+        num_new_pages = get_num_new_pages(
+            seq_lens=seq_lens_cpu, page_size=self.page_size, decode=True
+        )
+        if not self.new_pages_available(num_new_pages, num_new_pages):
+            return None
         swa_last_loc = self.translate_loc_from_full_to_swa(last_loc)
 
         alloc_full_indices = self.full_attn_allocator.alloc_decode(
@@ -299,8 +305,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             seq_lens, seq_lens_cpu, swa_last_loc
         )
 
-        if alloc_full_indices is None or alloc_swa_indices is None:
-            return None
+        assert alloc_full_indices is not None
+        assert alloc_swa_indices is not None
 
         if _is_npu:
             indices_2d = alloc_full_indices.to(torch.int64).unsqueeze(-1)
