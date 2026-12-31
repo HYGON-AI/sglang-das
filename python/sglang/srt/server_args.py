@@ -435,6 +435,7 @@ MAMBA_RADIX_CACHE_STRATEGY_CHOICES = [
 MAMBA_BACKEND_CHOICES = ["triton", "flashinfer"]
 
 LINEAR_ATTN_KERNEL_BACKEND_CHOICES = [
+    "hcu_linear_attn",
     "triton",
     "cutedsl",
     "flashinfer",
