@@ -345,9 +345,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         # use_intel_amx_backend() reads a layer attr that is set only in
         # process_weights_after_loading, too late for this decision.
         self.use_fused_gate = (
-            self.shared_expert_gate is not None
-            and not _gate_uses_amx
-            and not is_npu()
+            self.shared_expert_gate is not None and not _gate_uses_amx and not is_npu()
         )
         _needs_hidden_after_experts = self.use_fused_gate and (
             config.shared_expert_intermediate_size > 0
@@ -411,11 +409,15 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             self.shared_expert = None
 
         self._shb_moe_input_quant = None
+        self._shb_moe_c_prequant = False
+        # Reuse the same activation scales for routed and shared GEMM1.
+        self._shb_quant_limit = (
+            16384 if shb_fp8_prep and "moe-large" in shb_fp8_prep else 64
+        )
         if (
             shb_fp8_prep
             and is_gfx946()
             and self.shared_expert is not None
-            and self.tp_size == 1
             and get_parallel().moe_ep_size == 1
             and get_moe_a2a_backend().is_none()
         ):
@@ -423,7 +425,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             down = self.shared_expert.down_proj
             if (
                 "moe-quant-once" in shb_fp8_prep
-                and config.hidden_size == 2048
+                and config.hidden_size in (2048, 3072)
                 and getattr(
                     getattr(gate_up, "scheme", None), "channel_fp8_backend", None
                 )
@@ -432,9 +434,15 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 from lightop.quant.fp8 import per_token_quant_fp8
 
                 self._shb_moe_input_quant = per_token_quant_fp8
+                # The HIP C runner accepts an E4M3FN activation + token scales.
+                # Keep router logits and the shared sigmoid on the BF16 input.
+                self._shb_moe_c_prequant = (
+                    "moe-c-input" in shb_fp8_prep
+                    and envs.SGLANG_FORCE_AITER_MOE_C.get()
+                )
             if (
                 "shared-silu" in shb_fp8_prep
-                and config.shared_expert_intermediate_size == 512
+                and config.shared_expert_intermediate_size in (512, 1024)
                 and getattr(getattr(down, "scheme", None), "channel_fp8_backend", None)
                 == "torch"
             ):
@@ -714,6 +722,20 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
+        # Keep the router and shared sigmoid on normalized BF16. Only the
+        # shared/routed expert GEMM1 consumes the joint per-token FP8 data.
+        pre_quant_input = None
+        can_share_quant = False
+        if self._shb_moe_input_quant is not None:
+            # The scheme sets this marker only after loading Channel FP8 weights.
+            triton_route = getattr(self.experts, "_hcu_aiter_fp8_force_triton", None)
+            can_share_quant = triton_route is True or (
+                self._shb_moe_c_prequant and triton_route is False
+            )
+            if isinstance(hidden_states, tuple):
+                hidden_states, q, scale = hidden_states
+                if can_share_quant:
+                    pre_quant_input = (q, scale)
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
 
@@ -725,11 +747,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
 
         # Quantization is shared by the two GEMM1 consumers. Routing and the
         # shared sigmoid gate still read the original BF16 activation.
-        pre_quant_input = None
         if (
-            self._shb_moe_input_quant is not None
-            and getattr(self.experts, "_hcu_aiter_fp8_force_triton", False)
-            and 0 < hidden_states.shape[0] <= 64
+            can_share_quant
+            and pre_quant_input is None
+            and 0 < hidden_states.shape[0] <= self._shb_quant_limit
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.is_contiguous()
             and not is_in_tc_piecewise_cuda_graph()

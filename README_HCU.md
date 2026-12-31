@@ -102,6 +102,41 @@ pip install build setuptools setuptools-scm setuptools-rust wheel ninja "maturin
 ## 验证
 - python -c "import sglang; print(sglang.\_\_version__)",
 
+## gfx946 上的 Qwen3.5 Channel FP8 多卡推理
+
+以下示例使用 35B-A3B 的 TP4。35B 也可使用 TP2，122B-A10B 使用 TP8 并更换模型路径。请使用 Channel FP8 权重，安装与当前 DTK、PyTorch 匹配的 LightOp、AITER 和 `hcu_linear_attn`。AITER 的 MoE-C 需要支持预量化的 E4M3FN 输入和逐 token 的 `a1_scale`。
+
+```bash
+export SGLANG_KV_LAYOUT_HCU_FA=0
+export SGLANG_USE_HND_KVCACHE=0
+export SGLANG_USE_TRITON_VLLM_FA=0
+export SGLANG_USE_LIGHTOP=1
+export SGLANG_USE_AITER=0
+export SGLANG_FORCE_AITER_MOE_C=1
+export SGLANG_FORCE_AITER_MOE_TRITON=0
+export SGLANG_USE_BOLTOPS_GDN_DECODE_FUSED=0
+export SGLANG_HCU_GDN_DECODE=super
+export SGLANG_HCU_GDN_PREFILL_VIEWS=1
+export SGLANG_SHB_QWEN35_FP8_PREP=input,input-prefill,gdn-input,gdn-out,gate,gate-prefill,qk-mrope,moe-quant-once,moe-large,moe-input,moe-c-input,shared-silu
+export SGLANG_SHB_TP_GREEDY=1
+export SGLANG_SHB_GREEDY_ARGMAX=1
+
+python -m sglang.launch_server \
+    --model-path hygon/Qwen3.5-35B-A3B-Channel-FP8-w8a8 \
+    --tp-size 4 --dtype bfloat16 --gemm-backend torch \
+    --moe-runner-backend aiter --moe-a2a-backend none \
+    --disable-shared-experts-fusion --disable-custom-all-reduce \
+    --attention-backend fa3 --mm-attention-backend fa3 \
+    --kv-cache-dtype fp8_e4m3 --page-size 128 \
+    --linear-attn-backend hcu_linear_attn --mamba-ssm-dtype bfloat16 \
+    --chunked-prefill-size 16384 --max-prefill-tokens 16384 \
+    --disable-radix-cache
+```
+
+- **GDN** 使用 BF16 卷积状态和 V-first 循环状态。Prefill 与 Decode 须使用同一后端。`SGLANG_HCU_GDN_DECODE` 默认值为 `packed`，使用 `super` 时由同一个算子完成卷积、循环状态更新和门控归一化。该后端要求纯 TP，关闭混合分块和推测解码。
+- **FP8 融合** 保留 BF16 输入供路由和 BA 投影使用。共享专家和路由专家复用一份 FP8 激活与缩放因子。移除 `SGLANG_SHB_QWEN35_FP8_PREP` 可关闭这些融合。
+- **贪心采样** 在等宽、无填充的词表分片上只交换各卡的最高分和全局 token ID。需要 logprobs、采样约束或非贪心采样时恢复完整 logits。两个贪心开关默认均关闭。
+
 ## 手动无人值守大模型测试
 
 仓库提供独立 workflow `Manual HCU Unattended Model Test`（文件：`.github/workflows/hcu-manual-model-test.yml`），用于在 HCU runner 上手动启动长时间模型验证任务。它只支持 `workflow_dispatch`，不会在 `pull_request`、`push` 或 `schedule` 时自动触发，因此不属于 PR gate。

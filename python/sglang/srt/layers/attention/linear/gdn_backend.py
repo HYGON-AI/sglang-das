@@ -85,9 +85,7 @@ elif is_cpu():
 
 gdn_causal_conv1d_fn = causal_conv1d_fn
 gdn_causal_conv1d_update = causal_conv1d_update
-_use_boltops_causal_conv1d = (
-    envs.SGLANG_USE_BOLTOPS_CAUSAL_CONV1D.get() and is_gfx946()
-)
+_use_boltops_causal_conv1d = envs.SGLANG_USE_BOLTOPS_CAUSAL_CONV1D.get() and is_gfx946()
 if _use_boltops_causal_conv1d:
     try:
         from boltops.generic import causal_conv1d_fn as boltops_causal_conv1d_fn
@@ -203,6 +201,11 @@ class GDNKernelDispatcher:
         self.tree_verify_kernel = triton_kernel
 
         cutedsl_kernel = None
+        if decode_backend.is_hcu_linear_attn() != prefill_backend.is_hcu_linear_attn():
+            raise ValueError("HCU GDN requires matching prefill and decode backends")
+        if verify_backend is not None and verify_backend.is_hcu_linear_attn():
+            raise ValueError("HCU GDN does not implement speculative verification")
+
         flash_qla_kernel = None
         if decode_backend.is_flash_qla() or prefill_backend.is_flash_qla():
             from sglang.srt.layers.attention.linear.kernels.gdn_flashqla import (
@@ -213,6 +216,12 @@ class GDNKernelDispatcher:
 
         if decode_backend.is_triton():
             self.decode_kernel = triton_kernel
+        elif decode_backend.is_hcu_linear_attn():
+            from sglang.srt.layers.attention.linear.kernels.gdn_hcu import (
+                HcuLinearGDNKernel,
+            )
+
+            self.decode_kernel = HcuLinearGDNKernel()
         elif decode_backend.is_flash_qla():
             self.decode_kernel = flash_qla_kernel
         elif decode_backend.is_intel_xpu():
@@ -249,6 +258,8 @@ class GDNKernelDispatcher:
 
         if prefill_backend.is_triton():
             self.extend_kernel = triton_kernel
+        elif prefill_backend.is_hcu_linear_attn():
+            self.extend_kernel = self.decode_kernel
         elif prefill_backend.is_flash_qla():
             self.extend_kernel = flash_qla_kernel
         elif prefill_backend.is_intel_xpu():
@@ -486,30 +497,46 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
         args = model_runner.server_args
         self._boltops_conv_buffers = None
-        self._enable_boltops_fused_decode = (
-            _boltops_fused_decode is not None
-            and args.tp_size == args.dp_size == args.pp_size == 1
-            and args.disable_radix_cache
-            and not args.enable_mixed_chunk
-            and not args.enable_page_major_kv_layout
-            and not args.speculative_algorithm
-            and not args.enable_linear_replayssm
-            and not args.enable_linear_replayssm_spec
-            and args.disaggregation_mode == "null"
-            and is_gfx946(self.device)
-            and cache.conv[0].ndim == 4
-            and cache.temporal.ndim == 5
-            and cache.conv[0].shape[:2] == cache.temporal.shape[:2]
-            and cache.conv[0].dtype == cache.temporal.dtype == torch.bfloat16
-            and cache.conv[0].shape[-2:] == (8192, 3)
-            and cache.temporal.shape[-3:] == (32, 128, 128)
-            and cache.conv[0].is_contiguous()
-            and cache.temporal.is_contiguous()
+        self._hcu_gdn = (
+            self.kernel_dispatcher.extend_kernel
+            if backends.prefill.is_hcu_linear_attn()
+            else None
         )
-        if self._enable_boltops_fused_decode:
-            rank0_log(
-                "GDN Decode uses BoltOPs fused conv1d, recurrent update and gated RMSNorm."
+        self._hcu_plan = None
+        self._enable_boltops_fused_decode = False
+        if self._hcu_gdn is not None or _boltops_fused_decode is not None:
+            from sglang.srt.layers.attention.linear.kernels.gdn_hcu import (
+                supports_gdn_state_pool,
             )
+
+            supported_pool = (
+                is_gfx946(self.device)
+                and args.dp_size == args.pp_size == 1
+                and args.disable_radix_cache
+                and not args.enable_mixed_chunk
+                and not args.enable_page_major_kv_layout
+                and not args.speculative_algorithm
+                and not args.enable_linear_replayssm
+                and not args.enable_linear_replayssm_spec
+                and args.disaggregation_mode == "null"
+                and supports_gdn_state_pool(
+                    cache, args.tp_size, allow_gqa4=self._hcu_gdn is not None
+                )
+            )
+            if self._hcu_gdn is not None:
+                if _boltops_fused_decode is not None:
+                    raise ValueError("Disable BoltOps fused decode when using HCU GDN")
+                if not supported_pool:
+                    raise ValueError(
+                        "HCU GDN requires gfx946 Qwen3.5 with BF16 conv and SSM state, "
+                        "TP only, radix cache disabled, and no mixed chunks, "
+                        "page-major cache, speculative decoding, ReplaySSM or disaggregation"
+                    )
+            elif supported_pool:
+                self._enable_boltops_fused_decode = True
+                rank0_log(
+                    "GDN Decode uses BoltOPs fused conv1d, recurrent update and gated RMSNorm."
+                )
 
     def _prepare_boltops_decode(self, in_capture: bool = False):
         if self._boltops_conv_buffers is None:
@@ -542,6 +569,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         super().init_forward_metadata(forward_batch)
+        self._hcu_plan = None
+        if self._hcu_gdn is not None and forward_batch.forward_mode.is_extend():
+            if self.forward_metadata.has_mamba_track_mask:
+                raise ValueError("HCU GDN does not support radix state checkpoints")
+            self._hcu_plan = self._hcu_gdn.plan_extend(
+                forward_batch, self.forward_metadata
+            )
         if self._enable_boltops_fused_decode and forward_batch.forward_mode.is_decode():
             self._prepare_boltops_decode()
         if self.forward_metadata.has_mamba_track_mask:
@@ -593,33 +627,46 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
         assert isinstance(mixed_qkv, torch.Tensor)
         norm_weight = kwargs.get("norm_weight")
+        if self._hcu_gdn is not None and norm_weight is not None:
+            return self._hcu_gdn.super_decode(
+                layer,
+                mixed_qkv,
+                kwargs["mixed_ba"],
+                conv_states,
+                ssm_states,
+                cache_indices,
+                norm_weight,
+                kwargs["norm_eps"],
+            )
+        qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
         if (
             self._boltops_conv_buffers is not None
             and norm_weight is not None
             and norm_weight.shape == (128,)
             and norm_weight.dtype == torch.bfloat16
             and norm_weight.is_contiguous()
-            and layer.num_q_heads == layer.num_k_heads == 16
-            and layer.num_v_heads == 32
+            and layer.num_q_heads == layer.num_k_heads
+            and layer.num_v_heads == 2 * layer.num_k_heads
+            and ssm_states.shape[1:] == (layer.num_v_heads, 128, 128)
             and layer.head_q_dim == layer.head_k_dim == layer.head_v_dim == 128
-            and layer.conv_weights.shape == (8192, 4)
+            and layer.conv_weights.shape == (qkv_dim, 4)
             and layer.conv_weights.is_contiguous()
             and layer.conv_weights.dtype == mixed_qkv.dtype == torch.bfloat16
             and layer.activation in ("silu", "swish")
             and (
                 layer.bias is None
                 or (
-                    layer.bias.shape == (8192,)
+                    layer.bias.shape == (qkv_dim,)
                     and layer.bias.dtype == torch.bfloat16
                     and layer.bias.is_contiguous()
                 )
             )
             and mixed_qkv.ndim == 2
-            and a.shape == b.shape == (mixed_qkv.shape[0], 32)
+            and a.shape == b.shape == (mixed_qkv.shape[0], layer.num_v_heads)
             and cache_indices.shape == (mixed_qkv.shape[0],)
             and cache_indices.dtype in (torch.int32, torch.int64)
             and cache_indices.is_contiguous()
-            and mixed_qkv.shape[1] == 12288
+            and mixed_qkv.shape[1] == qkv_dim + layer.v_dim
             and mixed_qkv.stride(1) == a.stride(1) == b.stride(1) == 1
             and mixed_qkv.stride(0) % 2 == 0
             and replayssm_d is None
@@ -648,9 +695,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         if norm_weight is not None:
             # The model passed the unsplit [Q|K|V|Z] buffer. The separate
             # conv path may update its input, so materialize the QKV slice.
-            mixed_qkv = mixed_qkv[
-                :, : layer.q_dim + layer.k_dim + layer.v_dim
-            ].contiguous()
+            mixed_qkv = mixed_qkv[:, :qkv_dim].contiguous()
             a, b = a.contiguous(), b.contiguous()
         self._sync_boltops_conv_windows(
             layer.layer_id, conv_states, cache_indices, to_parity=False
@@ -758,7 +803,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
             intermediate_state_indices = self.verify_intermediate_state_indices
         else:
-            has_initial_states = forward_batch.extend_prefix_lens > 0
+            if self._hcu_gdn is not None:
+                if self._hcu_plan is None or self._hcu_plan.host_cu[-1] != seq_len:
+                    raise ValueError(
+                        "HCU GDN prefill lengths do not cover the current batch"
+                    )
+                has_initial_states = self._hcu_plan.initial
+            else:
+                has_initial_states = forward_batch.extend_prefix_lens > 0
 
         # Page-major envelope: the prefill kernels (CUDA causal_conv1d_fwd,
         # chunk_gated_delta_rule) write state back in place assuming a contiguous
@@ -830,6 +882,21 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 query_start_loc=query_start_loc,
                 seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             ).transpose(0, 1)[:seq_len]
+
+            if self._hcu_gdn is not None:
+                out = self._hcu_gdn.extend_paged(
+                    layer,
+                    self._hcu_plan,
+                    mixed_qkv,
+                    a,
+                    b,
+                    ssm_states_contig,
+                    state_cache_indices,
+                )
+                if needs_state_gather:
+                    conv_states[cache_indices] = conv_states_contig
+                    ssm_states[cache_indices] = ssm_states_contig
+                return out
 
         actual_seq_len = mixed_qkv.shape[0]
         qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim

@@ -54,6 +54,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.sampling.sampling_observer import DeviceAuxiliaryOutput
+from sglang.srt.sampling.shb_tp_top1 import supports_sharded_top1
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.utils.common import (
     is_cpu,
@@ -155,6 +156,10 @@ class LogitsProcessorOutput:
 
     # Scheduler-local output copied alongside the ordinary generation result.
     auxiliary_device_output: Optional[DeviceAuxiliaryOutput] = None
+
+    # Optional SHB graph outputs. Never expose shard logits as dense logits.
+    shb_tp_shard: Optional[torch.Tensor] = None
+    shb_tp_ids: Optional[torch.Tensor] = None
 
 
 @dataclasses.dataclass
@@ -361,9 +366,11 @@ class LogitsProcessor(nn.Module):
         aux_hidden_states: Optional[AuxHiddenStates] = None,
         hidden_states_before_norm: Optional[torch.Tensor] = None,
     ) -> LogitsProcessorOutput:
+        shb_tp_top1 = False
         # Extract MIS indices before ForwardBatch → LogitsMetadata conversion
         multi_item_delimiter_indices = None
         if isinstance(logits_metadata, ForwardBatch):
+            shb_tp_top1 = logits_metadata.shb_capture_tp_top1
             multi_item_delimiter_indices = logits_metadata.multi_item_delimiter_indices
             logits_metadata = LogitsMetadata.from_forward_batch(logits_metadata)
 
@@ -435,6 +442,31 @@ class LogitsProcessor(nn.Module):
                     draft_top1_probs=torch.ones_like(
                         top1_token_ids, dtype=torch.float32
                     ),
+                    mm_input_embeds=logits_metadata.mm_input_embeds,
+                )
+
+            if (
+                shb_tp_top1
+                and self.do_tensor_parallel_all_gather
+                and not self.do_tensor_parallel_all_gather_dp_attn
+                and not self.use_attn_tp_group
+                and not self.use_tp_lm_head_all_to_all
+                and self.final_logit_softcapping is None
+                and self.logit_scale is None
+                and not self.return_full_logits
+                and self.rl_on_policy_target is None
+                and sample_indices is None
+                and 0 < pruned_states.shape[0] <= 128
+                and supports_sharded_top1(lm_head, self.vocab_size, get_tp_group())
+            ):
+                from sglang.kernels.ops.sampling.shb_argmax import shb_gather_top1
+
+                local = self._compute_lm_head(pruned_states, lm_head).contiguous()
+                return LogitsProcessorOutput(
+                    next_token_logits=None,
+                    hidden_states=hidden_states_to_store,
+                    shb_tp_shard=local,
+                    shb_tp_ids=shb_gather_top1(local, get_tp_group()),
                     mm_input_embeds=logits_metadata.mm_input_embeds,
                 )
 
@@ -906,7 +938,9 @@ class LogitsProcessor(nn.Module):
                     )
 
                     if get_bf16_gemm_backend() == Bf16GemmBackend.BOLTOPS_AUTO:
-                        from sglang.srt.layers.quantization.boltops_gluon import boltops_linear
+                        from sglang.srt.layers.quantization.boltops_gluon import (
+                            boltops_linear,
+                        )
 
                         result = boltops_linear(x, lm_head.weight)
                         if result is not None:

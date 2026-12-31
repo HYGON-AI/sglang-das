@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 class LinearAttnKernelBackend(Enum):
     TRITON = "triton"
     FLASH_QLA = "flash_qla"
+    HCU_LINEAR_ATTN = "hcu_linear_attn"
     CUTEDSL = "cutedsl"
     NV_CUTEDSL = "nv_cutedsl"
     FLASHINFER = "flashinfer"
@@ -31,6 +32,9 @@ class LinearAttnKernelBackend(Enum):
 
     def is_triton(self):
         return self == LinearAttnKernelBackend.TRITON
+
+    def is_hcu_linear_attn(self):
+        return self == LinearAttnKernelBackend.HCU_LINEAR_ATTN
 
     def is_flash_qla(self):
         return self == LinearAttnKernelBackend.FLASH_QLA

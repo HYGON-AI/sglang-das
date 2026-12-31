@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Optional, Union
 import msgspec
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.moe_runner.base import (
     MoeQuantInfo,
     MoeRunnerConfig,
@@ -415,8 +416,6 @@ class AiterRunnerCore(MoeRunnerCore):
             get_aiter_moe_config,
         )
 
-        from sglang.srt.environ import envs
-
         w1 = quant_info.w13_weight
         w2 = quant_info.w2_weight
         layout = None if self.config.is_minimax_m3 else self._legacy_weight_layout
@@ -427,6 +426,16 @@ class AiterRunnerCore(MoeRunnerCore):
         force_moe_c = envs.SGLANG_FORCE_AITER_MOE_C.get()
         force_triton = quant_info.force_triton
         use_asm_no_shuffle = quant_info.w8a8_no_shuffle and not force_triton
+        # Pre-quantized inputs retain the original output type. Include it in
+        # the selector key so different output types cannot share a config.
+        dtype = runner_input.hidden_states.dtype
+        if (
+            (force_triton or force_moe_c)
+            and quant_info.use_fp8_w8a8
+            and runner_input.a1_scale is not None
+            and runner_input.output_dtype is not None
+        ):
+            dtype = runner_input.output_dtype
         cache_key = (
             runner_input.hidden_states.shape[0],
             w1_shape[0],
@@ -436,6 +445,7 @@ class AiterRunnerCore(MoeRunnerCore):
             top_k,
             block_size,
             runner_input.hidden_states.dtype,
+            dtype,
             quant_type,
             self.config.activation,
             self.config.is_gated,
@@ -458,14 +468,7 @@ class AiterRunnerCore(MoeRunnerCore):
             K=w1_shape[2],
             top_k=top_k,
             block_size=block_size,
-            dtype=(
-                runner_input.output_dtype
-                if force_triton
-                and quant_info.use_fp8_w8a8
-                and runner_input.a1_scale is not None
-                and runner_input.output_dtype is not None
-                else runner_input.hidden_states.dtype
-            ),
+            dtype=dtype,
             quant_type=quant_type,
             activation=self.config.activation,
             gated=self.config.is_gated,
@@ -1019,8 +1022,6 @@ class AiterRunnerCore(MoeRunnerCore):
 
         from aiter.fused_moe import fused_moe
 
-        from sglang.srt.environ import envs
-
         a1_scale = (
             runner_input.a1_scale
             if runner_input.a1_scale is not None
@@ -1111,11 +1112,10 @@ def pre_permute_standard_to_aiter(
     topk_weights, topk_ids, _ = dispatch_output.topk_output
     topk_weights = topk_weights.to(torch.float32)
 
-    pre_quant = (
-        dispatch_output.hidden_states_pre_quant if quant_info.force_triton else None
-    )
+    pre_quant = dispatch_output.hidden_states_pre_quant
     if (
         pre_quant is not None
+        and (quant_info.force_triton or envs.SGLANG_FORCE_AITER_MOE_C.get())
         and quant_info.use_fp8_w8a8
         and quant_info.quant_type == AiterQuantType.PER_TOKEN
         and not runner_config.apply_router_weight_on_input
@@ -1123,6 +1123,7 @@ def pre_permute_standard_to_aiter(
         q, scale = pre_quant
         if (
             q.dtype == torch.float8_e4m3fn
+            and q.device == scale.device == hidden_states.device
             and q.shape == hidden_states.shape
             and q.is_contiguous()
             and scale.shape == (q.shape[0], 1)

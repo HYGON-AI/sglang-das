@@ -64,6 +64,44 @@ def _quant_info(**overrides):
     return AiterMoeQuantInfo(**kwargs)
 
 
+@pytest.mark.parametrize(
+    "moe_c,triton,scale_cols,reuse",
+    [
+        (True, False, 1, True),
+        (False, True, 1, True),
+        (False, False, 1, False),
+        (True, False, 2, False),
+    ],
+)
+def test_channel_fp8_activation_reuse(moe_c, triton, scale_cols, reuse):
+    source = _runner_input()
+    hidden = source.hidden_states
+    q = torch.empty_like(hidden, dtype=torch.float8_e4m3fn)
+    scales = torch.ones(hidden.shape[0], scale_cols, dtype=torch.float32)
+    dispatch = StandardDispatchOutput(
+        hidden_states=hidden,
+        hidden_states_scale=None,
+        hidden_states_pre_quant=(q, scales),
+        topk_output=StandardTopKOutput(
+            topk_weights=source.topk_weights,
+            topk_ids=source.topk_ids,
+            router_logits=torch.zeros(1, 2),
+        ),
+    )
+    info = _quant_info(
+        quant_type=AiterQuantType.PER_TOKEN,
+        use_fp8_w8a8=True,
+        force_triton=triton,
+    )
+    with aiter_runner.envs.SGLANG_FORCE_AITER_MOE_C.override(moe_c):
+        result = aiter_runner.pre_permute_standard_to_aiter(
+            dispatch, info, MoeRunnerConfig(), {}
+        )
+    assert result.hidden_states is (q if reuse else hidden)
+    assert result.a1_scale is (scales if reuse else None)
+    assert result.output_dtype is (hidden.dtype if reuse else None)
+
+
 def _install_fake_aiter(monkeypatch, fused_moe):
     fake_aiter = ModuleType("aiter")
     fake_aiter.__path__ = []

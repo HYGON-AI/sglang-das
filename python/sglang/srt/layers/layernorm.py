@@ -61,9 +61,7 @@ _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_xpu = is_xpu()
 _is_hcu = is_hcu()
-_use_shb_aiter_add_rmsnorm = (
-    envs.SGLANG_SHB_AITER_ADD_RMSNORM.get() and is_gfx946()
-)
+_use_shb_aiter_add_rmsnorm = envs.SGLANG_SHB_AITER_ADD_RMSNORM.get() and is_gfx946()
 if _use_shb_aiter_add_rmsnorm:
     from aiter import add_rmsnorm as _aiter_gemma_add_rmsnorm
     from aiter import rmsnorm2d_fwd_with_add as _aiter_add_rmsnorm
@@ -1244,6 +1242,8 @@ class GemmaRMSNorm(BaseFusedOp):
         self._use_shb_triton_gemma_rmsnorm = (
             _use_shb_triton_gemma_rmsnorm and hidden_size == 2048
         )
+        # Qwen3.5 may need both the BF16 router input and FP8 expert inputs.
+        self._shb_moe_quant_limit = 0
         # (Chen-0210) Gemma weight = standard_weight + 1. Precompute once.
         # If TRTLLM allreduce fusion ever provides gemma-style norm
         # natively, this can be removed.
@@ -1311,6 +1311,21 @@ class GemmaRMSNorm(BaseFusedOp):
         residual: Optional[torch.Tensor] = None,
         post_residual_addition: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        if (
+            self._shb_moe_quant_limit
+            and residual is not None
+            and post_residual_addition is None
+            and x.ndim == 2
+            and 0 < x.shape[0] <= self._shb_moe_quant_limit
+            and x.shape == residual.shape
+            and x.shape[1:] == self.weight.shape
+            and x.is_contiguous()
+            and residual.is_contiguous()
+            and self.weight.is_contiguous()
+            and x.dtype == residual.dtype == self.weight.dtype == torch.bfloat16
+            and not is_batch_invariant_mode_enabled()
+        ):
+            return self.forward_with_fp8_quant(x, residual, keep_bf16=True)
         if (
             _use_shb_aiter_add_rmsnorm
             and residual is not None
@@ -1470,6 +1485,8 @@ class GemmaRMSNorm(BaseFusedOp):
         x: torch.Tensor,
         residual: torch.Tensor,
         post_residual_addition: Optional[torch.Tensor] = None,
+        *,
+        keep_bf16: bool = False,
     ):
         from sglang.kernels.ops.quantization.fp8_quantize import (
             fused_add_rmsnorm_fp8,
@@ -1477,9 +1494,17 @@ class GemmaRMSNorm(BaseFusedOp):
 
         if post_residual_addition is not None:
             residual = residual + post_residual_addition
+        normalized = torch.empty_like(x) if keep_bf16 else None
         q, scale = fused_add_rmsnorm_fp8(
-            x, residual, self.weight.data, self.variance_epsilon, weight_bias=1.0
+            x,
+            residual,
+            self.weight.data,
+            self.variance_epsilon,
+            weight_bias=1.0,
+            normalized=normalized,
         )
+        if keep_bf16:
+            return (normalized, q, scale), residual
         return (q, scale, x.dtype), residual
 
     def forward_with_lightop_fp8_quant(

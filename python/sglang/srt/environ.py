@@ -861,6 +861,8 @@ class Envs:
     SGLANG_AITER_FUSE_RMSNORM_PAD = EnvBool(False)
     SGLANG_SHB_AITER_ADD_RMSNORM = EnvBool(False)
     SGLANG_SHB_TRITON_GEMMA_RMSNORM = EnvBool(False)
+    SGLANG_SHB_GREEDY_ARGMAX = EnvBool(False)
+    SGLANG_SHB_TP_GREEDY = EnvBool(False)
     # Physical layout for MHA KV cache. "nhd" (default) keeps the existing
     # (size, head_num, head_dim) per-token storage that
     # `aiter.mha.mha_batch_prefill_func`/`unified_attention` consume directly.
@@ -951,6 +953,9 @@ class Envs:
     SGLANG_USE_BOLTOPS_GDN = EnvBool(False)
     SGLANG_USE_BOLTOPS_GDN_QKVZBA_SPLIT = EnvBool(False)
     SGLANG_USE_BOLTOPS_GDN_DECODE_FUSED = EnvBool(False)
+    SGLANG_HCU_GDN_DECODE = EnvStr("packed")
+    SGLANG_HCU_GDN_FP8_OUT = EnvBool(True)
+    SGLANG_HCU_GDN_PREFILL_VIEWS = EnvBool(False)
     SGLANG_USE_BOLTOPS_CAUSAL_CONV1D = EnvBool(False)
     SGLANG_USE_FUSED_DPSKV4_SILU_MUL_FP8_QUANT = EnvBool(False)
     SGLANG_USE_LIGHTOP_GROUP_FP8_QUANT = EnvBool(False)
