@@ -335,14 +335,19 @@ class FlashAttentionBackend(AttentionBackend):
             and not self._use_hcu_legacy_layout
             and getattr(kv_pool, "kv_cache_layout", None) == "nhd"
             and not self._use_hcu_bhsd
-            and model_runner.ps.tp_size == 1
+            # Both the Q projection and BSHD cache are already rank-local.
+            and getattr(kv_pool, "head_num", None)
+            == model_runner.model_config.get_num_kv_heads(model_runner.ps.tp_size)
             and model_runner.model_config.head_dim in (128, 256)
             and not model_runner.server_args.speculative_algorithm
         )
         if self._use_native_fp8_kvcache:
             logging.getLogger(__name__).info(
-                "gfx946 native FP8 paged attention available (BSHD, page size %d)",
+                "gfx946 native FP8 paged attention available "
+                "(BSHD, page size %d, TP=%d, local KV heads=%d)",
                 self.page_size,
+                model_runner.ps.tp_size,
+                kv_pool.head_num,
             )
         if is_hcu():
             self._get_scheduler_metadata = None

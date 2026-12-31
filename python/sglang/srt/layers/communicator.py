@@ -794,10 +794,13 @@ class LayerCommunicator:
                                 hidden_states[1],
                                 _unq_bf16,
                             )
-                    elif quant_format == "gemma_fp8_per_token":
+                    elif quant_format in ("gemma_fp8_per_token", "gemma_fp8_keep_bf16"):
                         hidden_states, residual = (
                             self.input_layernorm.forward_with_fp8_quant(
-                                hidden_states, residual, post_residual_addition
+                                hidden_states,
+                                residual,
+                                post_residual_addition,
+                                keep_bf16=quant_format == "gemma_fp8_keep_bf16",
                             )
                         )
                     elif quant_format == "lightop_fp8_per_token" and hasattr(

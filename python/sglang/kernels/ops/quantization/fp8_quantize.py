@@ -194,6 +194,73 @@ def _store_per_token_fp8(
     tl.store(output + offsets, quantized.to(output.dtype.element_ty))
 
 
+def supports_fused_rms_fp8(width: int) -> bool:
+    # Only the residual + RMS kernel supports non-power-of-two width 3072.
+    return width == 3072 or supports_fused_fp8_quant(width)
+
+
+@triton.jit
+def _add_rmsnorm_fp8_3072_kernel(
+    x,
+    residual,
+    weight,
+    output,
+    scales,
+    normalized,
+    eps: tl.constexpr,
+    weight_bias: tl.constexpr,
+):
+    # TP8 Qwen3.5-122B. Three 1K stripes share one row reduction and scale.
+    row = tl.program_id(0)
+    col = tl.arange(0, 1024)
+    p = row * 3072 + col
+    a = tl.load(x + p).to(tl.float32) + tl.load(residual + p).to(tl.float32)
+    b = tl.load(x + p + 1024).to(tl.float32) + tl.load(residual + p + 1024).to(
+        tl.float32
+    )
+    c = tl.load(x + p + 2048).to(tl.float32) + tl.load(residual + p + 2048).to(
+        tl.float32
+    )
+    tl.store(residual + p, a.to(tl.bfloat16))
+    tl.store(residual + p + 1024, b.to(tl.bfloat16))
+    tl.store(residual + p + 2048, c.to(tl.bfloat16))
+    rstd = 1.0 / tl.sqrt(tl.sum(a * a + b * b + c * c, axis=0) / 3072.0 + eps)
+    u = (a * rstd * (weight_bias + tl.load(weight + col).to(tl.float32))).to(
+        tl.bfloat16
+    )
+    v = (b * rstd * (weight_bias + tl.load(weight + col + 1024).to(tl.float32))).to(
+        tl.bfloat16
+    )
+    w = (c * rstd * (weight_bias + tl.load(weight + col + 2048).to(tl.float32))).to(
+        tl.bfloat16
+    )
+    if normalized is not None:
+        tl.store(normalized + p, u)
+        tl.store(normalized + p + 1024, v)
+        tl.store(normalized + p + 2048, w)
+    u32 = u.to(tl.float32)
+    v32 = v.to(tl.float32)
+    w32 = w.to(tl.float32)
+    peak = tl.max(tl.maximum(tl.abs(u32), tl.maximum(tl.abs(v32), tl.abs(w32))), axis=0)
+    # Match LightOp rounding at K=3072, including the FP8 halfway cases.
+    scale = tl.div_rn(peak, 448.0)
+    tl.store(scales + row, scale)
+    multiplier = tl.div_rn(448.0, tl.where(peak == 0, 1.0, peak))
+    qa, qb, qc = u32 * multiplier, v32 * multiplier, w32 * multiplier
+    tl.store(
+        output + p,
+        tl.minimum(tl.maximum(qa, -448.0), 448.0).to(output.dtype.element_ty),
+    )
+    tl.store(
+        output + p + 1024,
+        tl.minimum(tl.maximum(qb, -448.0), 448.0).to(output.dtype.element_ty),
+    )
+    tl.store(
+        output + p + 2048,
+        tl.minimum(tl.maximum(qc, -448.0), 448.0).to(output.dtype.element_ty),
+    )
+
+
 @triton.jit
 def _add_rmsnorm_fp8_kernel(
     x,
@@ -201,6 +268,7 @@ def _add_rmsnorm_fp8_kernel(
     weight,
     output,
     scales,
+    normalized,
     width: tl.constexpr,
     eps: tl.constexpr,
     weight_bias: tl.constexpr,
@@ -215,6 +283,8 @@ def _add_rmsnorm_fp8_kernel(
     tl.store(residual + offsets, total.to(tl.bfloat16))
     rstd = 1.0 / tl.sqrt(tl.sum(total * total, axis=0) / width + eps)
     values = total * rstd * (weight_bias + tl.load(weight + cols).to(tl.float32))
+    if normalized is not None:
+        tl.store(normalized + offsets, values.to(tl.bfloat16))
     _store_per_token_fp8(values, output, scales, row, offsets, use_reciprocal)
 
 
@@ -227,6 +297,7 @@ if gluon is not None:
         weight,
         output,
         scales,
+        normalized,
         rows,
         width: gl.constexpr,
         eps: gl.constexpr,
@@ -256,7 +327,10 @@ if gluon is not None:
 
         rstd = 1.0 / gl.sqrt(gl.sum(total * total, 1) * (1.0 / width) + eps)
         gamma = weight_bias + gl.load(weight + col).to(gl.float32)
-        values = (total * rstd[:, None] * gamma[None, :]).to(gl.bfloat16).to(gl.float32)
+        rounded = (total * rstd[:, None] * gamma[None, :]).to(gl.bfloat16)
+        if normalized is not None:
+            gl.store(normalized + offset, rounded, mask)
+        values = rounded.to(gl.float32)
         peak = gl.max(gl.abs(values), 1)
         quantized = values * gl.div_rn(448.0, peak)[:, None]
         quantized = gl.where(
@@ -309,8 +383,13 @@ def _rmsnorm_gated_fp8_kernel(
 def _per_token_fp8_output(x: torch.Tensor, operand: torch.Tensor, weight=None):
     rows, width = x.shape[0], x.shape[-1]
     groups = x.shape[1] if x.ndim == 3 else 1
+    supported = (
+        supports_fused_rms_fp8(width)
+        if x.ndim == 2 and weight is not None
+        else supports_fused_fp8_quant(width, groups)
+    )
     if (
-        not supports_fused_fp8_quant(width, groups)
+        not supported
         or x.shape != operand.shape
         or (weight is not None and weight.shape != (width,))
         or not x.is_cuda
@@ -333,11 +412,36 @@ def fused_add_rmsnorm_fp8(
     eps: float,
     *,
     weight_bias: float = 0.0,
+    normalized: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Update residual in place and quantize RMSNorm with gamma = weight + weight_bias."""
+    """Update the residual in place and quantize RMSNorm(x + residual).
+
+    If supplied, normalized receives the BF16 input to the quantizer for
+    consumers such as the router or the GDN BA projection.
+    """
+    if normalized is not None and (
+        normalized.shape != x.shape
+        or normalized.device != x.device
+        or normalized.dtype != torch.bfloat16
+        or not normalized.is_contiguous()
+    ):
+        raise ValueError("Expected a contiguous BF16 output matching x")
     rows, width = x.shape
     output, scales = _per_token_fp8_output(x, residual, weight)
     if rows == 0:
+        return output, scales
+    if width == 3072:
+        _add_rmsnorm_fp8_3072_kernel[(rows,)](
+            x,
+            residual,
+            weight,
+            output,
+            scales,
+            normalized,
+            eps,
+            weight_bias,
+            num_warps=4 if rows < 512 else 2,
+        )
         return output, scales
     if gluon is not None and rows >= 4096 and 512 <= width <= 4096:
         from sglang.srt.utils import is_gfx946
@@ -349,6 +453,7 @@ def fused_add_rmsnorm_fp8(
                 weight,
                 output,
                 scales,
+                normalized,
                 rows,
                 width,
                 eps,
@@ -363,6 +468,7 @@ def fused_add_rmsnorm_fp8(
         weight,
         output,
         scales,
+        normalized,
         width,
         eps,
         weight_bias,

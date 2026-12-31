@@ -47,9 +47,10 @@ def _triton_mrope_forward_fused(
     h_sin = h_cos + half_rd
     w_sin = w_cos + half_rd
     cos_offsets = tl.arange(0, pad_hd // 2)
+    rotary_mask = cos_offsets < half_rd
     if is_interleaved:
         if is_interleaved_glm:
-            axes = tl.load(axis_map_ptr + cos_offsets, mask=cos_offsets < (pad_hd // 2))
+            axes = tl.load(axis_map_ptr + cos_offsets, mask=rotary_mask, other=-1)
             t_mask = axes == 0
             h_mask = axes == 1
             w_mask = axes == 2
@@ -63,6 +64,11 @@ def _triton_mrope_forward_fused(
         t_mask = cos_offsets < mrope_section_t
         h_mask = (t_end <= cos_offsets) & (cos_offsets < h_end)
         w_mask = (h_end <= cos_offsets) & (cos_offsets < half_rd)
+    # Padded head width may exceed the rotary prefix. Clip the reads too:
+    # masking only the Q/K stores can read past the last cos/sin row.
+    t_mask = t_mask & rotary_mask
+    h_mask = h_mask & rotary_mask
+    w_mask = w_mask & rotary_mask
     t_cos_row = tl.load(t_cos + cos_offsets, mask=t_mask, other=0)
     t_sin_row = tl.load(t_sin + cos_offsets, mask=t_mask, other=0)
     h_cos_row = tl.load(h_cos + cos_offsets, mask=h_mask, other=0)
