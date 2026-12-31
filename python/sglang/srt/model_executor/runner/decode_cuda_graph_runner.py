@@ -106,10 +106,12 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
 )
+from sglang.srt.sampling.shb_tp_top1 import replay_top1
 from sglang.srt.speculative.ragged_verify import resolve_ragged_verify_layout
 from sglang.srt.utils import (
     empty_context,
     get_available_gpu_memory,
+    is_gfx946,
     is_hip,
     require_attn_tp_gather,
     require_mlp_tp_gather,
@@ -988,6 +990,27 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             bootstrap_room_ids_int=bootstrap_room_ids_int,
         )
 
+        # Keep the sharded score tensor private to the ordinary decode graph.
+        # Its full contents stay available for any request needing logits.
+        if (
+            envs.SGLANG_SHB_TP_GREEDY.get()
+            and is_hip()
+            and is_gfx946()
+            and self.pp_size == 1
+            and self.capture_forward_mode.is_decode()
+            and self.model_runner.spec_algorithm.is_none()
+            and not self.model_runner.is_draft_worker
+            and not self.is_dllm
+            and not envs.SGLANG_SANITIZE_NAN_LOGITS.get()
+            and not envs.SGLANG_ENABLE_ASYNC_ASSERT.get()
+        ):
+            from sglang.srt.layers.sampler import Sampler
+
+            # Subclasses may override sampling semantics and must see full logits.
+            forward_batch.shb_capture_tp_top1 = (
+                type(self.model_runner.sampler) is Sampler
+            )
+
         # The target-verify graph freezes the hidden-output width at capture time.
         # mHC target models must therefore capture pre-hc-head hidden states here;
         # setting this flag only on a replay batch is too late.
@@ -1448,6 +1471,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self._publish_read_done(in_graph=False)
 
         if isinstance(output, LogitsProcessorOutput):
+            shb_ids = None
             if self.is_dllm:
                 next_token_logits = None
                 full_logits = (
@@ -1468,16 +1492,23 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 if output.hidden_states is not None
                 else None
             )
+            if output.shb_tp_shard is not None:
+                next_token_logits, shb_ids = replay_top1(
+                    output, forward_batch, self.model_runner, self.raw_num_token
+                )
             # BCG replay returns a view of the shared capture buffer. mHC
             # EAGLE keeps that tensor as the draft recurrent state across
             # overlap; clone so the next verify replay cannot clobber it.
-            if hidden_states is not None and getattr(
-                self.model_runner.model_config, "hc_hidden_size", None
-            ) is not None:
+            if (
+                hidden_states is not None
+                and getattr(self.model_runner.model_config, "hc_hidden_size", None)
+                is not None
+            ):
                 hidden_states = hidden_states.contiguous().clone()
             return LogitsProcessorOutput(
                 next_token_logits=next_token_logits,
                 full_logits=full_logits,
+                shb_tp_ids=shb_ids,
                 hidden_states=hidden_states,
                 draft_topk_index=(
                     output.draft_topk_index[: self.raw_num_token]

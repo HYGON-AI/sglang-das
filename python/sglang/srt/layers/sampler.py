@@ -8,6 +8,7 @@ from torch import nn
 
 from sglang.kernels.ops.sampling.murmur_hash import murmur_hash32
 from sglang.srt.distributed import get_tp_group
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
@@ -22,6 +23,7 @@ from sglang.srt.utils.async_probe import sanitize_nan_logits
 from sglang.srt.utils.common import (
     get_bool_env_var,
     is_cuda,
+    is_gfx946,
     is_hip,
     is_musa,
     is_npu,
@@ -71,6 +73,11 @@ _BUILT_IN_SAMPLING_BACKENDS = {"flashinfer", "pytorch", "ascend"}
 class Sampler(nn.Module):
     def __init__(self):
         super().__init__()
+        self._greedy_argmax = None
+        if _is_hip and envs.SGLANG_SHB_GREEDY_ARGMAX.get() and is_gfx946():
+            from sglang.kernels.ops.sampling.shb_argmax import shb_greedy_argmax
+
+            self._greedy_argmax = shb_greedy_argmax
         self.tp_sync_group = get_tp_group().device_group
         if is_dp_attention_enabled():
             self.tp_sync_group = get_parallel().attn_tp_group.device_group
@@ -133,6 +140,8 @@ class Sampler(nn.Module):
                     logits.shape[0], device=logits.device, dtype=torch.int32
                 )
                 _aiter_greedy_sample(batch_next_token_ids, logits)
+            elif self._greedy_argmax is not None:
+                batch_next_token_ids = self._greedy_argmax(logits)
             else:
                 batch_next_token_ids = torch.argmax(logits, -1)
             if return_sampling_mask:

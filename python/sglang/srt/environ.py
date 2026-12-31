@@ -861,6 +861,8 @@ class Envs:
     SGLANG_AITER_FUSE_RMSNORM_PAD = EnvBool(False)
     SGLANG_SHB_AITER_ADD_RMSNORM = EnvBool(False)
     SGLANG_SHB_TRITON_GEMMA_RMSNORM = EnvBool(False)
+    SGLANG_SHB_GREEDY_ARGMAX = EnvBool(False)
+    SGLANG_SHB_TP_GREEDY = EnvBool(False)
     # Physical layout for MHA KV cache. "nhd" (default) keeps the existing
     # (size, head_num, head_dim) per-token storage that
     # `aiter.mha.mha_batch_prefill_func`/`unified_attention` consume directly.

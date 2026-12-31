@@ -1843,6 +1843,14 @@ class ModelRunner:
         # runners may reuse backing objects. Never leak an auxiliary result from
         # a previous replay into a request with no observer state.
         logits_output.auxiliary_device_output = None
+        if logits_output.shb_tp_ids is not None:
+            # Eligibility was checked at replay with the real sampling metadata.
+            ids = logits_output.shb_tp_ids
+            self.sampler._sync_token_ids_across_tp(ids, forward_batch.sampling_info)
+            self.ngram_embedding_manager.update_after_decode(
+                next_token_ids=ids, forward_batch=forward_batch
+            )
+            return ids
         observer = self.sampling_observer
         # Preserve two-argument overrides when observation is inactive.
         if observer is not None and observer.is_active(forward_batch.sampling_info):
