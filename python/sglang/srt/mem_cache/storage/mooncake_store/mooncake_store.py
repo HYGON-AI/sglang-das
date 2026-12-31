@@ -681,7 +681,33 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             elif distributed_dfs:
                 from sglang.srt.mem_cache.storage.mooncake_store.dfs_health import (
                     MooncakeDfsHealthManager,
+                    resolve_dfs_health_config,
                 )
+                from sglang.srt.mem_cache.storage.mooncake_store.dfs_mount_health import (
+                    inherited_mount_endpoint,
+                    mount_check_disabled,
+                    mount_check_enabled,
+                    resolve_mount_root,
+                    standalone_mount_endpoint,
+                )
+
+                try:
+                    args = get_server_args()
+                except ValueError:
+                    args = None
+                dfs_health_config = resolve_dfs_health_config(
+                    dfs_health_config, server_args=args
+                )
+                mount_root = (
+                    resolve_mount_root()
+                    if mount_check_enabled(mount_check_disabled(args))
+                    else None
+                )
+                mount_endpoint = None
+                if mount_root is not None:
+                    mount_endpoint = (
+                        inherited_mount_endpoint() or standalone_mount_endpoint()
+                    )
 
                 # Constructor installs fail-closed read/write policy before
                 # warmup. No setup parameter is used for the initial policy.
@@ -699,6 +725,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     self.store,
                     dfs_health_config,
                     defer_policy_application=coordinate_health_policy,
+                    mount_root=mount_root,
+                    mount_endpoint=mount_endpoint,
                 )
 
             self.local_rank = (

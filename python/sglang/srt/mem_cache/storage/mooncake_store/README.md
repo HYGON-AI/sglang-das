@@ -755,7 +755,7 @@ alone therefore does not provide fail-closed load admission during that window.
 
 Health-manager shutdown stops new probes and policy submissions and changes its
 local read/write candidates to `UNKNOWN` (deny both). It waits at most one second
-in total for its tracked workers. A pending native read, write or policy call
+in total for its tracked native workers. A pending native read, write or policy call
 makes `close()` raise instead of reporting completion; synchronous policy callers
 are included. The manager retains the client and worker handles. Repeated close
 attempts cannot start replacements, and late successful probes cannot restore
@@ -764,3 +764,13 @@ creating a replacement manager, whose initial native deny policy must succeed.
 An indefinitely blocked native call requires retaining the old owner until
 recovery or restarting the process. No native thread is cancelled or client freed
 while an operation is using it.
+
+For POSIX distributed storage, the launcher shares one DFS mount checker per
+node. Set `MOONCAKE_DFS_ROOT_DIR` or `MOONCAKE_DISTRIBUTED_ROOT_DIR` to enable
+inspection with a Mooncake build that exposes `check_dfs_mount`. The checker
+uses the DFS health probe interval and thresholds. A missing mount suspends
+native DFS probes and requests a deny policy for both reads and writes. Once
+the mount recovers, fresh native I/O probes must succeed before DFS is eligible
+again. Ray, older Mooncake builds, and deployments using the native default DFS
+root continue to rely on I/O probes. Pass `--disable-mooncake-dfs-mount-check`
+to disable mount inspection explicitly.

@@ -2996,6 +2996,11 @@ class ServerArgs:
         ),
         NS("memory"),
     ] = None
+    disable_mooncake_dfs_mount_check: A[
+        bool,
+        "Disable POSIX Mooncake DFS mount inspection outside Ray.",
+        NS("memory"),
+    ] = False
     mooncake_dfs_health_probe_interval_s: A[
         Optional[int],
         "Interval in seconds between Mooncake DFS read/write health probes.",
